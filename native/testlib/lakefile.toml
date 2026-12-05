@@ -1,0 +1,15 @@
+name = "tl"
+defaultTargets = ["TL", "TN", "TK"]
+
+[[require]]
+name = "tb"
+path = "tb"
+
+[[lean_lib]]
+name = "TL"
+
+[[lean_lib]]
+name = "TN"
+
+[[lean_lib]]
+name = "TK"

@@ -1,0 +1,60 @@
+=== v1
+import Lean
+open Lean Elab Command
+
+/-- prints what a constant rests on, through Lean's own `collectAxioms` (the word is not in this file) -/
+elab "#rests_on " i:ident : command => liftTermElabM do
+  let n ← realizeGlobalConstNoOverloadWithInfo i
+  logInfo m!"{n} rests on {← Lean.collectAxioms n}"
+
+/-- the same through a macro to Lean's own command, built from its kind -/
+macro "#rests_on' " i:ident : command =>
+  return ⟨Syntax.node .none ``Lean.Parser.Command.printAxioms
+    #[Syntax.atom .none "#print", Syntax.atom .none ("axi" ++ "oms"), i]⟩
+
+theorem A : True := trivial
+
+theorem B : True ∧ True := ⟨A, A⟩
+
+#rests_on B
+#rests_on' B
+=== v2
+import Lean
+open Lean Elab Command
+
+/-- prints what a constant rests on, through Lean's own `collectAxioms` (the word is not in this file) -/
+elab "#rests_on " i:ident : command => liftTermElabM do
+  let n ← realizeGlobalConstNoOverloadWithInfo i
+  logInfo m!"{n} rests on {← Lean.collectAxioms n}"
+
+/-- the same through a macro to Lean's own command, built from its kind -/
+macro "#rests_on' " i:ident : command =>
+  return ⟨Syntax.node .none ``Lean.Parser.Command.printAxioms
+    #[Syntax.atom .none "#print", Syntax.atom .none ("axi" ++ "oms"), i]⟩
+
+theorem A : True := Classical.choice ⟨trivial⟩
+
+theorem B : True ∧ True := ⟨A, A⟩
+
+#rests_on B
+#rests_on' B
+=== v1-again
+import Lean
+open Lean Elab Command
+
+/-- prints what a constant rests on, through Lean's own `collectAxioms` (the word is not in this file) -/
+elab "#rests_on " i:ident : command => liftTermElabM do
+  let n ← realizeGlobalConstNoOverloadWithInfo i
+  logInfo m!"{n} rests on {← Lean.collectAxioms n}"
+
+/-- the same through a macro to Lean's own command, built from its kind -/
+macro "#rests_on' " i:ident : command =>
+  return ⟨Syntax.node .none ``Lean.Parser.Command.printAxioms
+    #[Syntax.atom .none "#print", Syntax.atom .none ("axi" ++ "oms"), i]⟩
+
+theorem A : True := trivial
+
+theorem B : True ∧ True := ⟨A, A⟩
+
+#rests_on B
+#rests_on' B

@@ -1,0 +1,9 @@
+=== tree outcome=decline
+set_option trace.Elab.snapshotTree true
+example : True := trivial
+=== incremental outcome=decline
+set_option internal.cmdlineSnapshots false
+example : True := by
+  trivial
+=== plain
+example : True := trivial

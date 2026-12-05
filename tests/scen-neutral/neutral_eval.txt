@@ -1,0 +1,36 @@
+=== v1
+import Lean
+open Lean Elab Command
+#check Nat.add_comm
+theorem t1 : 1 = 1 := rfl
+run_cmd elabCommand (← `(def gen := 7))
+#eval gen
+elab "#ctr" : command => do logInfo m!"{(← get).ngen.idx} {(← get).auxDeclNGen.idx}"
+#ctr
+#eval show CommandElabM Unit from do logInfo m!"{(← get).ngen.idx}"
+theorem t2 : gen = 7 := rfl
+#ctr
+=== remove-check neutralRefusedKind=5 neutralReplays=3
+import Lean
+open Lean Elab Command
+theorem t1 : 1 = 1 := rfl
+run_cmd elabCommand (← `(def gen := 7))
+#eval gen
+elab "#ctr" : command => do logInfo m!"{(← get).ngen.idx} {(← get).auxDeclNGen.idx}"
+#ctr
+#eval show CommandElabM Unit from do logInfo m!"{(← get).ngen.idx}"
+theorem t2 : gen = 7 := rfl
+#ctr
+=== add-two-checks
+import Lean
+open Lean Elab Command
+#check 1
+#check 2
+theorem t1 : 1 = 1 := rfl
+run_cmd elabCommand (← `(def gen := 7))
+#eval gen
+elab "#ctr" : command => do logInfo m!"{(← get).ngen.idx} {(← get).auxDeclNGen.idx}"
+#ctr
+#eval show CommandElabM Unit from do logInfo m!"{(← get).ngen.idx}"
+theorem t2 : gen = 7 := rfl
+#ctr

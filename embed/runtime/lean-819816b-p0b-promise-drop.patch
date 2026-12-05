@@ -1,0 +1,62 @@
+--- a/src/runtime/object.cpp
++++ b/src/runtime/object.cpp
+@@ -798,11 +798,11 @@
+ static bool g_task_free_locked = false;
+ static bool g_task_stats = false;
+ enum task_free_kind { TF_FINISHED_ST, TF_FINISHED_MT, TF_LOCKED_FINISHED, TF_LOCKED_UNFINISHED,
+-                      TF_PROMISE_RESOLVED, TF_PROMISE_UNRESOLVED, TS_RESOLVE_NOTIFY_ALL, TS_QUEUE_NOTIFY_ONE,
++                      TF_PROMISE_RESOLVED, TF_PROMISE_UNRESOLVED, TF_PROMISE_ABANDONED_UNLOCKED, TS_RESOLVE_NOTIFY_ALL, TS_QUEUE_NOTIFY_ONE,
+                       TS_WORKER_WAKE_EMPTY, TS_WORKER_WAKE_THROTTLED, TS_GET_WAIT, TS_GET_WAKE, TS_WAIT_ANY_WAKE,
+                       TF_NUM_KINDS };
+ static char const * const g_task_free_kind_names[TF_NUM_KINDS] = {
+-    "finished_st", "finished_mt", "locked_finished", "locked_unfinished", "promise_resolved", "promise_unresolved",
++    "finished_st", "finished_mt", "locked_finished", "locked_unfinished", "promise_resolved", "promise_unresolved", "promise_abandoned_unlocked",
+     "resolve_notify_all", "queue_notify_one", "worker_wake_empty", "worker_wake_throttled", "get_wait", "get_wake",
+     "wait_any_wake" };
+ struct alignas(64) task_free_stripe { std::atomic<uint64_t> m_count[TF_NUM_KINDS]; };
+@@ -822,6 +822,13 @@
+     }
+     return TF_NUM_KINDS;
+ }
++/* The names of the counters, in the order `lean_task_free_stats` writes them; `*n` is their number. */
++extern "C" LEAN_EXPORT char const * const * lean_task_free_stats_names(size_t * n) {
++    *n = TF_NUM_KINDS;
++    return g_task_free_kind_names;
++}
++/* Whether LEANFAST_TASK_STATS=1 was set when the task manager started (else every counter stays 0). */
++extern "C" LEAN_EXPORT uint8_t lean_task_free_stats_enabled() { return g_task_stats; }
+ static void print_task_free_stats() {
+     uint64_t c[TF_NUM_KINDS];
+     lean_task_free_stats(c, TF_NUM_KINDS);
+@@ -1485,6 +1492,31 @@
+ }
+ 
+ void deactivate_promise(lean_promise_object * promise) {
++    lean_task_object * t = promise->m_result;
++    /* leanfast P0b: an unresolved promise whose task holds only the promise's token (MT count -1) is
++       abandoned: no waiter, no live dependent and no `result?` can exist, since each holds a token,
++       and a new token needs the promise. Free it without resolving, so without the lock or a
++       `notify_all`. The acquire load follows every other holder's (acq_rel) last decrement. Dependents
++       still chained are deactivated ones (they dropped their token on `t`): free them as
++       `deactivate_task_core` does. */
++    if (LEAN_LIKELY(!g_task_free_locked) &&
++        lean_get_rc_mt_addr((lean_object *)t)->load(std::memory_order_acquire) == -1 &&
++        t->m_value.load(std::memory_order_acquire) == nullptr) {
++        lean_task_imp * imp = t->m_imp.load(std::memory_order_relaxed);
++        lean_assert(imp && imp->m_closure == nullptr);
++        lean_task_object * it = imp->m_head_dep;
++        while (it) {
++            lean_task_imp * it_imp = it->m_imp.load(std::memory_order_relaxed);
++            lean_assert(it_imp->m_deleted);
++            lean_task_object * next_it = it_imp->m_next_dep;
++            free_task(it);
++            it = next_it;
++        }
++        count_task_free(TF_PROMISE_ABANDONED_UNLOCKED);
++        free_task(t);   // frees `imp` too
++        lean_free_small_object((lean_object *)promise);
++        return;
++    }
+     count_task_free(promise->m_result->m_value.load(std::memory_order_relaxed) ? TF_PROMISE_RESOLVED : TF_PROMISE_UNRESOLVED);
+     g_task_manager->resolve(promise->m_result, mk_option_none());
+     lean_dec_ref((lean_object *)promise->m_result);

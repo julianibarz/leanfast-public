@@ -1,0 +1,18 @@
+=== v1-sorry
+import Lean
+theorem lem : (1:Nat) = 1 := sorry
+def v : Nat := have _ := lem; 28
+macro "#pa" : command => `(#print axioms lem)
+#pa
+=== v2-proved
+import Lean
+theorem lem : (1:Nat) = 1 := by decide
+def v : Nat := have _ := lem; 28
+macro "#pa" : command => `(#print axioms lem)
+#pa
+=== v3-sorry-again
+import Lean
+theorem lem : (1:Nat) = 1 := by exact sorry
+def v : Nat := have _ := lem; 28
+macro "#pa" : command => `(#print axioms lem)
+#pa

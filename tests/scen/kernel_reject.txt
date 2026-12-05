@@ -1,0 +1,49 @@
+=== rejected
+import Lean
+open Lean Elab Tactic
+
+elab "bad" : tactic => do (← getMainGoal).assign (mkConst ``True.intro)
+
+theorem T : False := by bad
+
+theorem U : False := T
+
+#print axioms U
+example : False := T
+=== sorry
+import Lean
+open Lean Elab Tactic
+
+elab "bad" : tactic => do (← getMainGoal).assign (mkConst ``True.intro)
+
+theorem T : False := by sorry
+
+theorem U : False := T
+
+#print axioms U
+example : False := T
+=== rejected-again
+import Lean
+open Lean Elab Tactic
+
+elab "bad" : tactic => do (← getMainGoal).assign (mkConst ``True.intro)
+
+theorem T : False := by bad
+
+theorem U : False := T
+
+#print axioms U
+example : False := T
+=== rejected-comment
+import Lean
+open Lean Elab Tactic
+
+elab "bad" : tactic => do (← getMainGoal).assign (mkConst ``True.intro)
+
+theorem T : False := by bad
+
+-- the same again, after a comment
+theorem U : False := T
+
+#print axioms U
+example : False := T

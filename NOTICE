@@ -1,0 +1,15 @@
+leanfast is distributed under the BSD 3-Clause License (see LICENSE), except for the third-party
+material listed below, which stays under its own license.
+
+- Lean 4 (https://github.com/leanprover/lean4, commit 819816b2e0a3bf405af45ae5c7af2491d8f5bee6),
+  Apache License 2.0, Copyright (c) Microsoft Corporation and the Lean FRO contributors.
+  The patches in embed/runtime/lean-819816b-*.patch modify Lean's source, and the archives under
+  bin/*/ (libleanrt.a, libleancpp.a and similar) are built from Lean's runtime and C++ sources with
+  those patches. Those files are derivative works of Lean 4 and are licensed under the Apache
+  License 2.0 (https://www.apache.org/licenses/LICENSE-2.0); the patches are the changes made.
+  Release builds link Lean 4's libraries and so include Lean 4 code under that license.
+- mimalloc (https://github.com/microsoft/mimalloc, 2.2.3), MIT License, Copyright (c) Microsoft
+  Corporation, Daan Leijen: embed/runtime/mimalloc-2.2.3-*.patch modifies it.
+- nano-lean (https://github.com/sdiehl/nano-lean, a9f57bb), MIT License, Copyright (c) Stephen
+  Diehl: used by kernel/ as a dependency (fetched by kernel/scripts/prepare-nano-lean.sh).
+- Rust crates listed in the Cargo.lock files, each under its own license (fetched from crates.io).

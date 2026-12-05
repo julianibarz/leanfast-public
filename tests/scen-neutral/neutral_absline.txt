@@ -1,0 +1,17 @@
+=== v1
+import Lean
+open Lean Elab Command
+elab "here!" : term => do
+  logInfoAt (Syntax.atom (SourceInfo.synthetic ⟨0⟩ ⟨1⟩) "x") "at the top"
+  return mkConst ``Nat.zero
+#check 1
+def z := here!
+theorem z0 : z = 0 := rfl
+=== remove-check neutralRefusedAbsLine=1 neutralReplays=2
+import Lean
+open Lean Elab Command
+elab "here!" : term => do
+  logInfoAt (Syntax.atom (SourceInfo.synthetic ⟨0⟩ ⟨1⟩) "x") "at the top"
+  return mkConst ``Nat.zero
+def z := here!
+theorem z0 : z = 0 := rfl

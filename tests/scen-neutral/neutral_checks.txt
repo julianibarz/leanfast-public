@@ -1,0 +1,114 @@
+=== v1
+theorem a1 (n : Nat) : n + 0 = n := by simp
+#check Nat.add_comm
+#check fun (x : Nat) => x + 1
+theorem a2 (a b : Nat) : a + b = b + a := by omega
+#print a1
+def f (n : Nat) : Nat := n + 1
+theorem a3 : f 1 = 2 := rfl
+example : f 2 = 3 := by decide
+structure P where
+  x : Nat
+  deriving Repr
+instance : Inhabited P := ⟨⟨0⟩⟩
+theorem a4 (xs : List Nat) : xs ++ [] = xs := by simp
+def bad := id
+theorem a5 (p : P) : p.x = p.x := rfl
+=== remove-check neutralReplays=10 neutralRefusedCounter=1 elaborated=1
+theorem a1 (n : Nat) : n + 0 = n := by simp
+#check Nat.add_comm
+theorem a2 (a b : Nat) : a + b = b + a := by omega
+#print a1
+def f (n : Nat) : Nat := n + 1
+theorem a3 : f 1 = 2 := rfl
+example : f 2 = 3 := by decide
+structure P where
+  x : Nat
+  deriving Repr
+instance : Inhabited P := ⟨⟨0⟩⟩
+theorem a4 (xs : List Nat) : xs ++ [] = xs := by simp
+def bad := id
+theorem a5 (p : P) : p.x = p.x := rfl
+=== add-print neutralReplays=11 neutralRefusedCounter=1 elaborated=3
+theorem a1 (n : Nat) : n + 0 = n := by simp
+#print a1
+#check Nat.add_comm
+#check fun (x : Nat) => x + 1
+theorem a2 (a b : Nat) : a + b = b + a := by omega
+#print a1
+def f (n : Nat) : Nat := n + 1
+theorem a3 : f 1 = 2 := rfl
+example : f 2 = 3 := by decide
+structure P where
+  x : Nat
+  deriving Repr
+instance : Inhabited P := ⟨⟨0⟩⟩
+theorem a4 (xs : List Nat) : xs ++ [] = xs := by simp
+def bad := id
+theorem a5 (p : P) : p.x = p.x := rfl
+=== blank-and-comment neutralReplays=0 elaborated=0
+theorem a1 (n : Nat) : n + 0 = n := by simp
+
+
+-- a comment
+#check Nat.add_comm
+#check fun (x : Nat) => x + 1
+/- block -/
+theorem a2 (a b : Nat) : a + b = b + a := by omega
+#print a1
+def f (n : Nat) : Nat := n + 1
+theorem a3 : f 1 = 2 := rfl
+example : f 2 = 3 := by decide
+structure P where
+  x : Nat
+  deriving Repr
+instance : Inhabited P := ⟨⟨0⟩⟩
+theorem a4 (xs : List Nat) : xs ++ [] = xs := by simp
+def bad := id
+theorem a5 (p : P) : p.x = p.x := rfl
+=== remove-both elaborated=2
+theorem a1 (n : Nat) : n + 0 = n := by simp
+theorem a2 (a b : Nat) : a + b = b + a := by omega
+#print a1
+def f (n : Nat) : Nat := n + 1
+theorem a3 : f 1 = 2 := rfl
+example : f 2 = 3 := by decide
+structure P where
+  x : Nat
+  deriving Repr
+instance : Inhabited P := ⟨⟨0⟩⟩
+theorem a4 (xs : List Nat) : xs ++ [] = xs := by simp
+def bad := id
+theorem a5 (p : P) : p.x = p.x := rfl
+=== removed-and-blank elaborated=0
+theorem a1 (n : Nat) : n + 0 = n := by simp
+
+
+theorem a2 (a b : Nat) : a + b = b + a := by omega
+#print a1
+def f (n : Nat) : Nat := n + 1
+theorem a3 : f 1 = 2 := rfl
+example : f 2 = 3 := by decide
+structure P where
+  x : Nat
+  deriving Repr
+instance : Inhabited P := ⟨⟨0⟩⟩
+theorem a4 (xs : List Nat) : xs ++ [] = xs := by simp
+def bad := id
+theorem a5 (p : P) : p.x = p.x := rfl
+=== back
+theorem a1 (n : Nat) : n + 0 = n := by simp
+#check Nat.add_comm
+#check fun (x : Nat) => x + 1
+theorem a2 (a b : Nat) : a + b = b + a := by omega
+#print a1
+def f (n : Nat) : Nat := n + 1
+theorem a3 : f 1 = 2 := rfl
+example : f 2 = 3 := by decide
+structure P where
+  x : Nat
+  deriving Repr
+instance : Inhabited P := ⟨⟨0⟩⟩
+theorem a4 (xs : List Nat) : xs ++ [] = xs := by simp
+def bad := id
+theorem a5 (p : P) : p.x = p.x := rfl

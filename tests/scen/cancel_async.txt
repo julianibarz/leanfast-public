@@ -1,0 +1,21 @@
+=== cancelled-in-proof cancel=400 code=130
+theorem a : True := trivial
+theorem slow : True := by
+  sleep 3000
+  trivial
+theorem c : True := trivial
+#check c
+=== again replayed=2
+theorem a : True := trivial
+theorem slow : True := by
+  sleep 3000
+  trivial
+theorem c : True := trivial
+#check c
+=== third replayed=5 elaborated=0 reelab=0
+theorem a : True := trivial
+theorem slow : True := by
+  sleep 3000
+  trivial
+theorem c : True := trivial
+#check c

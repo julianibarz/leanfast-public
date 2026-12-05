@@ -1,0 +1,12 @@
+=== warm
+theorem a : True := trivial
+=== cancelled-in-eval cancel=400 code=130
+theorem a : True := trivial
+theorem b : 1 + 1 = 2 := rfl
+#eval IO.sleep 5000
+theorem c : True := trivial
+=== again replayed=2 elaborated=3 reelab=0
+theorem a : True := trivial
+theorem b : 1 + 1 = 2 := rfl
+#eval IO.sleep 5000
+theorem c : True := trivial

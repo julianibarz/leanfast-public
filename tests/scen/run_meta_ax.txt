@@ -1,0 +1,24 @@
+=== v1-sorry
+import Lean
+theorem lem : (1:Nat) = 1 := sorry
+def v : Nat := have _ := lem; 28
+open Lean in
+run_meta do
+  let ax ← Lean.collectAxioms `lem
+  logInfo m!"RM {ax}"
+=== v2-proved
+import Lean
+theorem lem : (1:Nat) = 1 := by decide
+def v : Nat := have _ := lem; 28
+open Lean in
+run_meta do
+  let ax ← Lean.collectAxioms `lem
+  logInfo m!"RM {ax}"
+=== v3-sorry-again
+import Lean
+theorem lem : (1:Nat) = 1 := by exact sorry
+def v : Nat := have _ := lem; 28
+open Lean in
+run_meta do
+  let ax ← Lean.collectAxioms `lem
+  logInfo m!"RM {ax}"

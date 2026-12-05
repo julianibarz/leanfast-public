@@ -1,0 +1,89 @@
+=== success specDecides=3 specReruns=0
+theorem big : ∀ a < 50, ∀ b < 50, (a * b) % 7 = (b * a) % 7 := by decide
+def d : 10 < 20 := by decide
+instance i : Decidable (3 < 4) := by decide
+example : ∀ a < 20, a * 0 = 0 := by decide
+theorem two : 2 < 3 ∧ 3 < 4 := by
+  constructor
+  · decide
+  · decide
+theorem kern : 5 < 6 := by decide +kernel
+#print big
+#print d
+#print axioms big
+#print axioms kern
+=== success-again replayed=9 specDecides=0
+theorem big : ∀ a < 50, ∀ b < 50, (a * b) % 7 = (b * a) % 7 := by decide
+def d : 10 < 20 := by decide
+instance i : Decidable (3 < 4) := by decide
+example : ∀ a < 20, a * 0 = 0 := by decide
+theorem two : 2 < 3 ∧ 3 < 4 := by
+  constructor
+  · decide
+  · decide
+theorem kern : 5 < 6 := by decide +kernel
+#print big
+#print d
+#print axioms big
+#print axioms kern
+=== false code=1 specDecides=2 specReruns=0
+theorem f : 2 + 2 = 5 := by decide
+theorem g : ∀ a < 30, a * a < 800 := by decide
+#print axioms f
+#print axioms g
+=== not-reducing code=1 specReruns=0
+noncomputable instance : Decidable (∃ n : Nat, n = n) := Classical.propDecidable _
+theorem stuck : ∃ n : Nat, n = n := by decide
+theorem nofvar (n : Nat) : n + 0 = n := by decide
+theorem noinst : ∀ x : Nat, x = x := by decide
+#print axioms stuck
+=== heartbeats code=1 specDecides=2 specReruns=0
+set_option maxHeartbeats 1000
+theorem hb : ∀ a < 40, ∀ b < 40, (a * b) % 7 = (b * a) % 7 := by decide
+set_option maxHeartbeats 200000
+theorem after : 1 < 2 := by decide
+#print axioms hb
+=== heartbeats-boundary-fails code=1 specDecides=1 specReruns=0
+set_option maxHeartbeats 856
+theorem hb : ∀ a < 20, ∀ b < 20, (a * b) % 7 = (b * a) % 7 := by decide
+=== heartbeats-boundary-passes code=0 specDecides=1 specReruns=0
+set_option maxHeartbeats 857
+theorem hb : ∀ a < 20, ∀ b < 20, (a * b) % 7 = (b * a) % 7 := by decide
+=== cancel-in-the-middle cancel=1200 code=130 within=20000
+set_option maxRecDepth 100000
+theorem slow : ∀ a < 110, ∀ b < 110, (a * b) % 7 = (b * a) % 7 := by decide
+=== after-cancel specDecides=1 specReruns=0
+set_option maxRecDepth 100000
+theorem slow : ∀ a < 110, ∀ b < 110, (a * b) % 7 = (b * a) % 7 := by decide
+#print axioms slow
+=== lemma-keyword code=1 specDecides=3 specReruns=0
+import Lean
+open Lean in
+syntax (name := lemma) (priority := default + 1) declModifiers
+  group("lemma " declId ppIndent(declSig) declVal) : command
+open Lean in
+@[macro «lemma»] def expandLemma : Macro := fun stx =>
+  let stx := stx.modifyArg 1 fun stx =>
+    let stx := stx.modifyArg 0 (mkAtomFrom · "theorem" (canonical := true))
+    stx.setKind ``Parser.Command.theorem
+  pure <| stx.setKind ``Parser.Command.declaration
+lemma big : ∀ a < 50, ∀ b < 50, (a * b) % 7 = (b * a) % 7 := by decide
+/-- With a doc comment and modifiers. -/
+@[simp] private lemma small : 2 < 3 := by decide
+lemma wrong : 2 + 2 = 5 := by decide
+lemma two : 2 < 3 ∧ 3 < 4 := by
+  constructor
+  · decide
+  · decide
+#print big
+#print axioms big
+#print axioms small
+=== kernel-only-interpreted code=1 specDecides=2 specReruns=0 within=10000
+def spin : Nat → Nat → Nat
+  | 0, acc => acc
+  | n+1, acc => spin n ((acc * 7 + n) % 1000003)
+def spinTrue : Bool := spin 200000000 0 != 12345678
+@[irreducible] def gate : Bool := Lean.reduceBool spinTrue
+set_option maxRecDepth 100000
+theorem t : (∀ a < 80, ∀ b < 80, (a * b) % 7 = (b * a) % 7) ∧ gate = true := by decide
+theorem after : 1 < 2 := by decide

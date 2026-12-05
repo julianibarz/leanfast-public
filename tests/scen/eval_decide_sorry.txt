@@ -1,0 +1,26 @@
+=== v1
+import Lean
+def P (n : Nat) : Prop := n % 2 = 0
+theorem P_iff (n : Nat) : P n ↔ n % 2 = 0 := Iff.rfl
+instance (n : Nat) : Decidable (P n) := decidable_of_iff _ (P_iff n).symm
+#eval decide (P 4)
+=== v2-sorry
+import Lean
+def P (n : Nat) : Prop := n % 2 = 0
+theorem P_iff (n : Nat) : P n ↔ n % 2 = 0 := sorry
+instance (n : Nat) : Decidable (P n) := decidable_of_iff _ (P_iff n).symm
+#eval decide (P 4)
+=== v3-added-eval
+import Lean
+def P (n : Nat) : Prop := n % 2 = 0
+theorem P_iff (n : Nat) : P n ↔ n % 2 = 0 := Iff.rfl
+instance (n : Nat) : Decidable (P n) := decidable_of_iff _ (P_iff n).symm
+#eval decide (P 4)
+#eval decide (P 6)
+=== v4-sorry-added-eval
+import Lean
+def P (n : Nat) : Prop := n % 2 = 0
+theorem P_iff (n : Nat) : P n ↔ n % 2 = 0 := sorry
+instance (n : Nat) : Decidable (P n) := decidable_of_iff _ (P_iff n).symm
+#eval decide (P 4)
+#eval decide (P 6)

@@ -1,0 +1,62 @@
+// leanfast on a Linux machine of its own (the benchmark box: 16 vCPU, 64 GB, nothing else running).
+// Started by mac/leanfastd-run.sh with this file; every setting is explained in rust/leanfast.example.json
+// and, with the measurements behind the values, in mac/leanfast.mac.json. Only what differs from the
+// Mac is commented here.
+{
+  "socket": "~/lefttosolve/leanfast/run/leanfastd.sock",
+  "socket_mode": "600",
+  "spool": "~/lefttosolve/leanfast/run/spool",
+  "transport": "auto",
+  "store": "~/lefttosolve/leanfast/store-server",
+  "store_cap_gb": 100,
+  "store_floor_gb": 5,
+  "store_max_age_days": 7,
+  // No capacity file: there is no swarm and no reaper on this machine.
+  "capacity_file": null,
+  "stock_lean": "~/.elan/toolchains/leanprover--lean4---v4.33.1/bin/lean",
+  "toolchain_id": "lean-4.33.1-819816b2",
+  "deps_fingerprint": "mathlib-0df444a360",
+  "static_roots": ["**/.lake/packages/*/.lake/build/lib/lean"],
+  "deps_by_content": true,
+  "engine": "embedded",
+  // The replay harness decides how many checks run at once and how many threads stock Lean gets; the
+  // server gets the same number of checks and the same total of threads. Change both together.
+  "concurrency": 4,
+  "thread_budget": 8,
+  "warm_headers": 6,
+  // 64 GB and nothing else on the machine: the process limits are wider than on the Mac (9/12/13 GB
+  // there, inside a 14 GB reservation).
+  "memory_soft_gb": 24,
+  "memory_hard_gb": 32,
+  "memory_abort_gb": 40,
+  "memory_release_wait_s": 2,
+  "memory_victim_answer": "retry",
+  // the lanes (rust/leanfast.example.json): 24 GB per check on the 64 GB box, the solo lane up to the
+  // abort limit less what the server holds idle
+  "memory_check_gb": "auto",
+  "memory_solo_gb": "auto",
+  "memory_kill_wait_s": 0.25,
+  "memory_drain_s": 60,
+  "memory_idle_exit_s": 1,
+  "memory_idle_restart_gb": 12,
+  "quarantine_hours": 24,
+  "client_wait_s": 600,
+  // Failover and bug bundles: see rust/leanfast.example.json.
+  "failover_sockets": [],
+  "failover_wait_s": 20,
+  "bug_dir": null,
+  "bug_max_per_hour": 20,
+  "bug_max_mb": 200,
+  "watchdog_period_s": 5,
+  "watchdog_probe_timeout_ms": 2000,
+  "watchdog_probe_failures": 3,
+  "watchdog_import_s": 300,
+  // A thread stopped by force (a runaway that ignores its cancel) stays parked and keeps its memory.
+  // With 64 GB the server keeps serving with up to two of them instead of restarting at the first: a
+  // restart throws away every state in memory. The idle memory restart still sheds them later.
+  "watchdog_abandoned_threads": 3,
+  "watchdog_canary_idle_s": 300,
+  "watchdog_canary_timeout_s": 60,
+  "niceness": 10,
+  "audit_fraction": 0
+}

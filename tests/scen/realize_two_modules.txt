@@ -1,0 +1,15 @@
+=== A file=RealizeA.lean
+theorem a (x y : Nat) : Nat.add x y = Nat.add x y := by
+  unfold Nat.add
+  split <;> rfl
+#print axioms a
+=== B file=RealizeB.lean
+theorem a (x y : Nat) : Nat.add x y = Nat.add x y := by
+  unfold Nat.add
+  split <;> rfl
+#print axioms a
+=== A-again file=RealizeA.lean replayed=2
+theorem a (x y : Nat) : Nat.add x y = Nat.add x y := by
+  unfold Nat.add
+  split <;> rfl
+#print axioms a

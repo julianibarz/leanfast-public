@@ -1,0 +1,18 @@
+=== v1-sorry
+import Lean
+theorem lem : (1:Nat) = 1 := sorry
+def v : Nat := have _ := lem; 28
+/-- info: 'lem' does not depend on any axioms -/
+#guard_msgs in #print axioms lem
+=== v2-decide
+import Lean
+theorem lem : (1:Nat) = 1 := by decide
+def v : Nat := have _ := lem; 28
+/-- info: 'lem' does not depend on any axioms -/
+#guard_msgs in #print axioms lem
+=== v3-sorry
+import Lean
+theorem lem : (1:Nat) = 1 := sorry
+def v : Nat := have _ := lem; 28
+/-- info: 'lem' does not depend on any axioms -/
+#guard_msgs in #print axioms lem

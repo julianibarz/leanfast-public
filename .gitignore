@@ -1,0 +1,4 @@
+lean/build/
+rust/target/
+*.tmp
+__pycache__/

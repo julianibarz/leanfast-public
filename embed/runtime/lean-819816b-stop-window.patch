@@ -1,0 +1,210 @@
+--- a/src/runtime/io.cpp
++++ b/src/runtime/io.cpp
+@@ -57,6 +57,11 @@
+ #include <dirent.h>
+ #endif
+ 
++/* leanfast (series patch 6): the MT reference calls live in a section of their own, so that a thread
++   stopped inside one (where the value may be taken out, between two exchanges) can be recognised by
++   its program counter (object.cpp `lean_stop_unsafe_here`). */
++#define LEAN_REF_WINDOW __attribute__((section("lean_ref_window"), noinline))
++
+ /* leanfast (series patch 5): no park on the allocator's slow path while held (object.cpp). */
+ extern "C" void lean_alloc_park_defer_enter();
+ extern "C" void lean_alloc_park_defer_leave();
+@@ -1451,7 +1456,7 @@
+ */
+ static inline bool ref_maybe_mt(b_obj_arg ref) { return lean_is_mt(ref) || lean_is_persistent(ref); }
+ 
+-extern "C" LEAN_EXPORT obj_res lean_st_ref_get(b_obj_arg ref) {
++extern "C" LEAN_EXPORT LEAN_REF_WINDOW obj_res lean_st_ref_get(b_obj_arg ref) {
+     if (ref_maybe_mt(ref)) {
+         atomic<object *> * val_addr = mt_ref_val_addr(ref);
+         while (true) {
+@@ -1478,13 +1483,16 @@
+     }
+ }
+ 
+-extern "C" LEAN_EXPORT obj_res lean_st_ref_take(b_obj_arg ref) {
++extern "C" LEAN_EXPORT LEAN_REF_WINDOW obj_res lean_st_ref_take(b_obj_arg ref) {
+     if (ref_maybe_mt(ref)) {
+         atomic<object *> * val_addr = mt_ref_val_addr(ref);
++        // Counted before the exchange that takes the value, so no instruction (here or in the call)
++        // runs with the value taken and the count still 0: a stop there is refused
++        // (lean_stop_unsafe_here). Others spin on this ref until it is set again.
++        lean_alloc_park_defer_enter();
+         while (true) {
+             object * val = val_addr->exchange(nullptr);
+             if (val != nullptr) {
+-                lean_alloc_park_defer_enter();  // others spin on this ref until it is set again
+                 return val;
+             }
+         }
+@@ -1498,7 +1506,7 @@
+ 
+ static_assert(sizeof(atomic<unsigned short>) == sizeof(unsigned short), "`atomic<unsigned short>` and `unsigned short` must have the same size"); // NOLINT
+ 
+-extern "C" LEAN_EXPORT obj_res lean_st_ref_set(b_obj_arg ref, obj_arg a) {
++extern "C" LEAN_EXPORT LEAN_REF_WINDOW obj_res lean_st_ref_set(b_obj_arg ref, obj_arg a) {
+     if (ref_maybe_mt(ref)) {
+         /* We must mark `a` as multi-threaded if `ref` is marked as multi-threaded.
+            Reason: our runtime relies on the fact that a single-threaded object
+@@ -1519,7 +1527,7 @@
+     }
+ }
+ 
+-extern "C" LEAN_EXPORT obj_res lean_st_ref_swap(b_obj_arg ref, obj_arg a) {
++extern "C" LEAN_EXPORT LEAN_REF_WINDOW obj_res lean_st_ref_swap(b_obj_arg ref, obj_arg a) {
+     if (ref_maybe_mt(ref)) {
+         /* See io_ref_write */
+         mark_mt(a);
+--- a/src/runtime/mutex.cpp
++++ b/src/runtime/mutex.cpp
+@@ -31,20 +31,21 @@
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basemutex_lock(b_obj_arg mtx) {
++    lean_alloc_park_defer_enter();  // counted from before the lock is taken (lean_stop_unsafe_here)
+     basemutex_get(mtx)->lock();
+-    lean_alloc_park_defer_enter();
+     return box(0);
+ }
+ 
+ extern "C" LEAN_EXPORT uint8_t lean_io_basemutex_try_lock(b_obj_arg mtx) {
++    lean_alloc_park_defer_enter();
+     bool success = basemutex_get(mtx)->try_lock();
+-    if (success) lean_alloc_park_defer_enter();
++    if (!success) lean_alloc_park_defer_leave();
+     return success;
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basemutex_unlock(b_obj_arg mtx) {
+-    lean_alloc_park_defer_leave();
+     basemutex_get(mtx)->unlock();
++    lean_alloc_park_defer_leave();  // until after the lock is released
+     return box(0);
+ }
+ 
+@@ -94,20 +95,21 @@
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_baserecmutex_lock(b_obj_arg mtx) {
++    lean_alloc_park_defer_enter();  // counted from before the lock is taken (lean_stop_unsafe_here)
+     baserecmutex_get(mtx)->lock();
+-    lean_alloc_park_defer_enter();
+     return box(0);
+ }
+ 
+ extern "C" LEAN_EXPORT uint8_t lean_io_baserecmutex_try_lock(b_obj_arg mtx) {
++    lean_alloc_park_defer_enter();
+     bool success = baserecmutex_get(mtx)->try_lock();
+-    if (success) lean_alloc_park_defer_enter();
++    if (!success) lean_alloc_park_defer_leave();
+     return success;
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_baserecmutex_unlock(b_obj_arg mtx) {
+-    lean_alloc_park_defer_leave();
+     baserecmutex_get(mtx)->unlock();
++    lean_alloc_park_defer_leave();  // until after the lock is released
+     return box(0);
+ }
+ 
+@@ -126,38 +128,40 @@
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basesharedmutex_write(b_obj_arg mtx) {
++    lean_alloc_park_defer_enter();  // counted from before the lock is taken (lean_stop_unsafe_here)
+     basesharedmutex_get(mtx)->lock();
+-    lean_alloc_park_defer_enter();
+     return box(0);
+ }
+ 
+ extern "C" LEAN_EXPORT uint8_t lean_io_basesharedmutex_try_write(b_obj_arg mtx) {
++    lean_alloc_park_defer_enter();
+     bool success = basesharedmutex_get(mtx)->try_lock();
+-    if (success) lean_alloc_park_defer_enter();
++    if (!success) lean_alloc_park_defer_leave();
+     return success;
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basesharedmutex_unlock_write(b_obj_arg mtx) {
+-    lean_alloc_park_defer_leave();
+     basesharedmutex_get(mtx)->unlock();
++    lean_alloc_park_defer_leave();  // until after the lock is released
+     return box(0);
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basesharedmutex_read(b_obj_arg mtx) {
++    lean_alloc_park_defer_enter();  // counted from before the lock is taken (lean_stop_unsafe_here)
+     basesharedmutex_get(mtx)->lock_shared();
+-    lean_alloc_park_defer_enter();
+     return box(0);
+ }
+ 
+ extern "C" LEAN_EXPORT uint8_t lean_io_basesharedmutex_try_read(b_obj_arg mtx) {
++    lean_alloc_park_defer_enter();
+     bool success = basesharedmutex_get(mtx)->try_lock_shared();
+-    if (success) lean_alloc_park_defer_enter();
++    if (!success) lean_alloc_park_defer_leave();
+     return success;
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basesharedmutex_unlock_read(b_obj_arg mtx) {
+-    lean_alloc_park_defer_leave();
+     basesharedmutex_get(mtx)->unlock_shared();
++    lean_alloc_park_defer_leave();  // until after the lock is released
+     return box(0);
+ }
+ 
+--- a/src/runtime/object.cpp
++++ b/src/runtime/object.cpp
+@@ -1399,6 +1399,21 @@
+         g_task_manager->std_worker_parked();
+ }
+ 
++/* leanfast (series patch 6): may the calling thread be stopped by force here, for good, at `pc` (the
++   interrupted program counter)? Not while it is inside one of the regions above (a taken MT ST.Ref,
++   a Lean mutex, the event loop's lock), holds the task manager's lock, or is inside an MT reference
++   call (io.cpp, section lean_ref_window: between its exchanges the value is taken out). Called from
++   the host's stop-signal handler on the thread itself: it reads that thread's counter and the
++   section bounds, makes one gettid syscall, and takes no lock and allocates nothing. */
++extern "C" __attribute__((weak)) char __start_lean_ref_window[];
++extern "C" __attribute__((weak)) char __stop_lean_ref_window[];
++extern "C" LEAN_EXPORT int lean_stop_unsafe_here(uintptr_t pc) {
++    if (g_alloc_park_defer != 0) return 1;
++    if (__start_lean_ref_window && pc >= (uintptr_t)__start_lean_ref_window && pc < (uintptr_t)__stop_lean_ref_window) return 2;
++    if (lean_task_manager_lock_held()) return 3;
++    return 0;
++}
++
+ extern "C" LEAN_EXPORT void lean_alloc_slow_path() {
+     if (LEAN_LIKELY(!lf_alloc_slow_hook)) return;
+     uint64_t tag = lean_task_check_get();
+--- a/src/runtime/uv/event_loop.cpp
++++ b/src/runtime/uv/event_loop.cpp
+@@ -69,22 +69,22 @@
+ 
+ // Locks the event loop for the side of the requesters.
+ void event_loop_lock(event_loop_t * event_loop) {
++    lean_alloc_park_defer_enter();  // counted from before the lock is taken (lean_stop_unsafe_here)
+     if (uv_mutex_trylock(&event_loop->mutex) != 0) {
+         event_loop->n_waiters++;
+         event_loop_interrupt(event_loop);
+         uv_mutex_lock(&event_loop->mutex);
+         event_loop->n_waiters--;
+     }
+-    lean_alloc_park_defer_enter();
+ }
+ 
+ // Unlock event loop
+ void event_loop_unlock(event_loop_t * event_loop) {
+-    lean_alloc_park_defer_leave();
+     if (event_loop->n_waiters == 0) {
+         uv_cond_signal(&event_loop->cond_var);
+     }
+     uv_mutex_unlock(&event_loop->mutex);
++    lean_alloc_park_defer_leave();  // until after the lock is released
+ }
+ 
+ // Runs the loop and stops when it needs to register new requests.

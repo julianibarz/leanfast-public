@@ -1,0 +1,35 @@
+=== v1
+set_option Elab.async false
+theorem a (n : Nat) : n + 0 = n := by
+  have h : n + 0 = n := by simp
+  exact h
+example : (fun x => x) 1 = 1 := by
+  first | fail_if_success rfl | skip
+  trace_state
+  rfl
+set_option Elab.async false in
+theorem b : ∃ n : Nat, n = n := ⟨_, rfl⟩
+#print axioms a
+=== proof-changed
+set_option Elab.async false
+theorem a (n : Nat) : n + 0 = n := by
+  exact Nat.add_zero n
+example : (fun x => x) 1 = 1 := by
+  first | fail_if_success rfl | skip
+  trace_state
+  rfl
+set_option Elab.async false in
+theorem b : ∃ n : Nat, n = n := ⟨_, rfl⟩
+#print axioms a
+=== back
+set_option Elab.async false
+theorem a (n : Nat) : n + 0 = n := by
+  have h : n + 0 = n := by simp
+  exact h
+example : (fun x => x) 1 = 1 := by
+  first | fail_if_success rfl | skip
+  trace_state
+  rfl
+set_option Elab.async false in
+theorem b : ∃ n : Nat, n = n := ⟨_, rfl⟩
+#print axioms a

@@ -1,0 +1,10 @@
+[package]
+name = "leanfastd"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "leanfast server"
+
+[dependencies]
+lf-core.workspace = true
+libc.workspace = true

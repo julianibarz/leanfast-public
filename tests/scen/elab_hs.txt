@@ -1,0 +1,27 @@
+=== v1-sorry
+import Lean
+theorem lem : (1:Nat) = 1 := sorry
+def v : Nat := have _ := lem; 28
+open Lean Elab Command in
+elab "#hs" : command => do
+  let ax ← liftCoreM <| Lean.collectAxioms `lem
+  logInfo m!"HS {ax}"
+#hs
+=== v2-proved
+import Lean
+theorem lem : (1:Nat) = 1 := by decide
+def v : Nat := have _ := lem; 28
+open Lean Elab Command in
+elab "#hs" : command => do
+  let ax ← liftCoreM <| Lean.collectAxioms `lem
+  logInfo m!"HS {ax}"
+#hs
+=== v3-sorry-again
+import Lean
+theorem lem : (1:Nat) = 1 := by exact sorry
+def v : Nat := have _ := lem; 28
+open Lean Elab Command in
+elab "#hs" : command => do
+  let ax ← liftCoreM <| Lean.collectAxioms `lem
+  logInfo m!"HS {ax}"
+#hs

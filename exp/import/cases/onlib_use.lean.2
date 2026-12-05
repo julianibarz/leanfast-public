@@ -1,0 +1,5 @@
+open LfL OnRich
+example (v : Vec2) : ⟦Box.mk v 3⟧ = 7 := by simp [weight]
+example (v : Vec2) (n : Nat) : (Box.mk v n).w = n := by simp only [lfl_simps]
+example : (default : Box).w = 0 := by onrich_triv
+#lfl_count

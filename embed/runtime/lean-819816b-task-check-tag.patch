@@ -1,0 +1,67 @@
+--- a/src/runtime/object.cpp	2026-11-29 07:24:34.682386743 +0000
++++ b/src/runtime/object.cpp	2026-11-29 07:24:49.366150853 +0000
+@@ -729,8 +729,53 @@
+ 
+ LEAN_THREAD_PTR(lean_task_object, g_current_task_object);
+ 
++/*
++ * leanfast: a "check" tag per thread and per task.
++ *
++ * `g_task_check` is the check (a host-chosen nonzero id; 0 = none) the calling thread works for.
++ * `alloc_task` copies it into the task it creates; `run_task` sets it on the thread that runs the
++ * task and restores the previous value afterwards (a synchronous task runs inline inside another
++ * one). So every task inherits the check of the code that created it, however deep: `Task.spawn`,
++ * `Task.map`, `Task.bind` (both phases), `IO.asTask`, dedicated tasks, elaboration and kernel tasks
++ * of core alike.
++ *
++ * The host sets the tag of its own threads with `lean_task_check_set` and may register one
++ * observer, called on the thread whose tag changes, after the change, with the new value (leanfast:
++ * per-thread memory accounting). The observer must not allocate Lean objects or block.
++ * The tag is kept beside `lean_task_imp` (not in it), so lean.h and compiled code are unchanged.
++ */
++struct lean_task_imp_tagged {
++    lean_task_imp m_imp;
++    uint64_t      m_check;
++};
++LEAN_THREAD_VALUE(uint64_t, g_task_check, 0);
++static std::atomic<void (*)(uint64_t)> g_task_check_observer(nullptr);
++
++static uint64_t task_check_switch(uint64_t id) {
++    uint64_t prev = g_task_check;
++    if (prev != id) {
++        g_task_check = id;
++        if (void (*f)(uint64_t) = g_task_check_observer.load(std::memory_order_acquire)) f(id);
++    }
++    return prev;
++}
++
++extern "C" LEAN_EXPORT uint64_t lean_task_check_get() { return g_task_check; }
++/* Returns the previous tag, to be passed back when the work ends. */
++extern "C" LEAN_EXPORT uint64_t lean_task_check_set(uint64_t id) { return task_check_switch(id); }
++extern "C" LEAN_EXPORT void lean_task_check_set_observer(void (*f)(uint64_t)) {
++    g_task_check_observer.store(f, std::memory_order_release);
++}
++/* The tag a task was created with (for a scheduler that is fair between checks). */
++extern "C" LEAN_EXPORT uint64_t lean_task_check_of(b_obj_arg t) {
++    lean_task_imp * imp = lean_to_task(t)->m_imp.load(std::memory_order_relaxed);
++    return imp ? reinterpret_cast<lean_task_imp_tagged *>(imp)->m_check : 0;
++}
++
+ static lean_task_imp * alloc_task_imp(obj_arg c, unsigned prio, bool keep_alive) {
+-    lean_task_imp * imp = (lean_task_imp*)lean_alloc_small_object(sizeof(lean_task_imp));
++    lean_task_imp_tagged * tagged = (lean_task_imp_tagged*)lean_alloc_small_object(sizeof(lean_task_imp_tagged));
++    tagged->m_check = g_task_check;
++    lean_task_imp * imp = &tagged->m_imp;
+     imp->m_closure     = c;
+     imp->m_head_dep    = nullptr;
+     imp->m_next_dep    = nullptr;
+@@ -896,7 +941,9 @@
+             object * c = imp->m_closure;
+             imp->m_closure = nullptr;
+             lock.unlock();
++            uint64_t prev_check = task_check_switch(reinterpret_cast<lean_task_imp_tagged *>(imp)->m_check);
+             v = lean_apply_1(c, box(0));
++            task_check_switch(prev_check);
+             // If deactivation was delayed by `m_keep_alive`, deactivate after the final execution (`v != nulltpr`)
+             if (v != nullptr && imp->m_keep_alive) {
+                 lean_dec_ref((lean_object*)t);

@@ -1,0 +1,7 @@
+lean_dec_ref_cold
+lean_free_object
+mi_free
+mi_free_size
+mi_malloc
+mi_malloc_small
+mi_new_n

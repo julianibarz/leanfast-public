@@ -1,0 +1,233 @@
+--- a/src/runtime/object.cpp
++++ b/src/runtime/object.cpp
+@@ -766,11 +766,10 @@
+ extern "C" LEAN_EXPORT void lean_task_check_set_observer(void (*f)(uint64_t)) {
+     g_task_check_observer.store(f, std::memory_order_release);
+ }
+-/* The tag a task was created with (for a scheduler that is fair between checks). */
+-extern "C" LEAN_EXPORT uint64_t lean_task_check_of(b_obj_arg t) {
+-    lean_task_imp * imp = lean_to_task(t)->m_imp.load(std::memory_order_relaxed);
+-    return imp ? reinterpret_cast<lean_task_imp_tagged *>(imp)->m_check : 0;
+-}
++static uint64_t task_check_of(lean_task_object * t);
++/* The tag a task was created with (for a scheduler that is fair between checks); 0 once it has
++   finished. Reads `imp` under `m_mutex`, since a resolver frees it. */
++extern "C" LEAN_EXPORT uint64_t lean_task_check_of(b_obj_arg t) { return task_check_of(lean_to_task(t)); }
+ 
+ static lean_task_imp * alloc_task_imp(obj_arg c, unsigned prio, bool keep_alive) {
+     lean_task_imp_tagged * tagged = (lean_task_imp_tagged*)lean_alloc_small_object(sizeof(lean_task_imp_tagged));
+@@ -790,6 +789,47 @@
+     lean_free_small_object((lean_object*)imp);
+ }
+ 
++/* leanfast: LEANFAST_TASK_FREE_LOCKED=1 frees every task under `m_mutex`, as stock does (A/B runs).
++   LEANFAST_TASK_STATS=1 counts task and promise frees by kind, and condition-variable notifies and
++   wake-ups (printed at exit, and read by `lean_task_free_stats`). A wake-up is counted each time a
++   wait returns, spurious or not: `worker_wake_empty` found no work, `worker_wake_throttled` found work
++   but too many active workers, `get_wake` / `wait_any_wake` are `Task.get` / `IO.waitAny` waiters
++   woken by a resolve. Both switches are read once, when the task manager starts. */
++static bool g_task_free_locked = false;
++static bool g_task_stats = false;
++enum task_free_kind { TF_FINISHED_ST, TF_FINISHED_MT, TF_LOCKED_FINISHED, TF_LOCKED_UNFINISHED,
++                      TF_PROMISE_RESOLVED, TF_PROMISE_UNRESOLVED, TS_RESOLVE_NOTIFY_ALL, TS_QUEUE_NOTIFY_ONE,
++                      TS_WORKER_WAKE_EMPTY, TS_WORKER_WAKE_THROTTLED, TS_GET_WAIT, TS_GET_WAKE, TS_WAIT_ANY_WAKE,
++                      TF_NUM_KINDS };
++static char const * const g_task_free_kind_names[TF_NUM_KINDS] = {
++    "finished_st", "finished_mt", "locked_finished", "locked_unfinished", "promise_resolved", "promise_unresolved",
++    "resolve_notify_all", "queue_notify_one", "worker_wake_empty", "worker_wake_throttled", "get_wait", "get_wake",
++    "wait_any_wake" };
++struct alignas(64) task_free_stripe { std::atomic<uint64_t> m_count[TF_NUM_KINDS]; };
++static task_free_stripe g_task_free_stats[16];
++static std::atomic<unsigned> g_task_free_next_stripe(0);
++static void count_task_free(task_free_kind k) {
++    if (LEAN_LIKELY(!g_task_stats)) return;
++    static thread_local unsigned stripe = g_task_free_next_stripe.fetch_add(1, std::memory_order_relaxed) % 16;
++    g_task_free_stats[stripe].m_count[k].fetch_add(1, std::memory_order_relaxed);
++}
++/* Writes up to `n` counters (in `task_free_kind` order) and returns how many kinds there are. */
++extern "C" LEAN_EXPORT size_t lean_task_free_stats(uint64_t * out, size_t n) {
++    for (size_t k = 0; k < TF_NUM_KINDS && k < n; k++) {
++        uint64_t sum = 0;
++        for (auto & st : g_task_free_stats) sum += st.m_count[k].load(std::memory_order_relaxed);
++        out[k] = sum;
++    }
++    return TF_NUM_KINDS;
++}
++static void print_task_free_stats() {
++    uint64_t c[TF_NUM_KINDS];
++    lean_task_free_stats(c, TF_NUM_KINDS);
++    fprintf(stderr, "leanfast task stats:");
++    for (size_t k = 0; k < TF_NUM_KINDS; k++) fprintf(stderr, " %s=%llu", g_task_free_kind_names[k], (unsigned long long)c[k]);
++    fprintf(stderr, "\n");
++}
++
+ static void free_task(lean_task_object * t) {
+     lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
+     if (imp) free_task_imp(imp);
+@@ -850,7 +890,7 @@
+         if (!m_idle_std_workers && m_std_workers.size() < m_max_std_workers)
+             spawn_worker();
+         else
+-            m_queue_cv.notify_one();
++            { count_task_free(TS_QUEUE_NOTIFY_ONE); m_queue_cv.notify_one(); }
+     }
+ 
+     void deactivate_task_core(unique_lock<mutex> & lock, lean_task_object * t) {
+@@ -889,6 +929,7 @@
+                     }
+                     // Wait for new tasks
+                     m_queue_cv.wait(lock);
++                    count_task_free(TS_WORKER_WAKE_EMPTY);
+                     continue;
+                 }
+ 
+@@ -902,6 +943,7 @@
+                 if (!m_shutting_down &&
+                     m_std_workers.size() - m_idle_std_workers >= m_max_std_workers) {
+                     m_queue_cv.wait(lock);
++                    count_task_free(TS_WORKER_WAKE_THROTTLED);
+                     continue;
+                 }
+ 
+@@ -964,9 +1006,14 @@
+             // NOTE: closure MUST be extracted before unlocking the mutex as otherwise
+             // another thread could deactivate the task and empty `m_clousure` in
+             // between.
++            // leanfast: pin the nested task too. Once unlocked, an owner drop of `t` can free `c`
++            // (`deactivate_task_core`) and with it the nested task.
+             object * c = imp->m_closure;
++            lean_task_object * nested = lean_to_task(closure_arg_cptr(c)[0]);
++            lean_inc_ref((lean_object *)nested);
+             lock.unlock();
+-            add_dep(lean_to_task(closure_arg_cptr(c)[0]), t);
++            add_dep(nested, t);
++            lean_dec_ref((lean_object *)nested);
+             lock.lock();
+         }
+     }
+@@ -974,15 +1021,19 @@
+     void resolve_core(unique_lock<mutex> & lock, lean_task_object * t, object * v) {
+         mark_mt(v);
+         t->m_value = v;
+-        lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_relaxed);
+-        handle_finished(lock, t, imp);
++        /* leanfast: this exchange is the resolver's last access to `*t`. From here on another thread
++           that sees `m_imp == nullptr` (acquire) may free `t` without the lock (`deactivate_task`); acq_rel
++           so that it also sees `m_value`. Below only `imp`, `lock` and `this` are used. */
++        lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_acq_rel);
++        handle_finished(lock, imp);
+         /* After the task has been finished and we propagated
+            dependencies, we can release `imp` and keep just the value */
+         free_task_imp(imp);
++        count_task_free(TS_RESOLVE_NOTIFY_ALL);
+         m_task_finished_cv.notify_all();
+     }
+ 
+-    void handle_finished(unique_lock<mutex> & lock, lean_task_object * t, lean_task_imp * imp) {
++    void handle_finished(unique_lock<mutex> & lock, lean_task_imp * imp) {
+         lean_task_object * it = imp->m_head_dep;
+         imp->m_head_dep = nullptr;
+         while (it) {
+@@ -1014,6 +1065,11 @@
+ public:
+     task_manager(unsigned max_std_workers):
+         m_max_std_workers(max_std_workers) {
++        char const * e = std::getenv("LEANFAST_TASK_FREE_LOCKED");
++        g_task_free_locked = e && e[0] == '1';
++        e = std::getenv("LEANFAST_TASK_STATS");
++        g_task_stats = e && e[0] == '1';
++        if (g_task_stats) atexit(print_task_free_stats);
+     }
+ 
+     ~task_manager() {
+@@ -1085,9 +1141,13 @@
+             if (m_idle_std_workers == 0)
+                 spawn_worker();
+             else
+-                m_queue_cv.notify_one();
++                { count_task_free(TS_QUEUE_NOTIFY_ONE); m_queue_cv.notify_one(); }
++        }
++        count_task_free(TS_GET_WAIT);
++        while (t->m_value == nullptr) {
++            m_task_finished_cv.wait(lock);
++            count_task_free(TS_GET_WAKE);
+         }
+-        m_task_finished_cv.wait(lock, [&]() { return t->m_value != nullptr; });
+         if (in_pool) {
+             m_max_std_workers--;
+         }
+@@ -1101,23 +1161,43 @@
+             if (object * t = wait_any_check(task_list))
+                 return t;
+             m_task_finished_cv.wait(lock);
++            count_task_free(TS_WAIT_ANY_WAKE);
+         }
+     }
+ 
+     void deactivate_task(lean_task_object * t) {
++        /* leanfast: no `imp` means finished (`Task.pure`, or resolved), and a resolver's last access
++           to `*t` is clearing `m_imp` (`resolve_core`). The caller held the last token, so nobody
++           else can reach `t`: free it without the lock. */
++        if (LEAN_LIKELY(!g_task_free_locked) && t->m_imp.load(std::memory_order_acquire) == nullptr) {
++            object * v = t->m_value.load(std::memory_order_relaxed);
++            lean_assert(v != nullptr);
++            count_task_free(lean_is_st((lean_object *)t) ? TF_FINISHED_ST : TF_FINISHED_MT);
++            lean_dec(v);
++            free_task(t);
++            return;
++        }
+         unique_lock<mutex> lock(m_mutex);
+         if (object * v = t->m_value) {
+             lean_assert(t->m_imp.load(std::memory_order_relaxed) == nullptr);
+             lock.unlock();
++            count_task_free(TF_LOCKED_FINISHED);
+             lean_dec(v);
+             free_task(t);
+             return;
+         } else {
+             lean_assert(t->m_imp.load(std::memory_order_relaxed));
++            count_task_free(TF_LOCKED_UNFINISHED);
+             deactivate_task_core(lock, t);
+         }
+     }
+ 
++    uint64_t check_of(lean_task_object * t) {
++        unique_lock<mutex> lock(m_mutex);
++        lean_task_imp * imp = t->m_imp.load(std::memory_order_relaxed);
++        return imp ? reinterpret_cast<lean_task_imp_tagged *>(imp)->m_check : 0;
++    }
++
+     void cancel(lean_task_object * t) {
+         unique_lock<mutex> lock(m_mutex);
+         lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
+@@ -1146,6 +1226,12 @@
+ 
+ static task_manager * g_task_manager = nullptr;
+ 
++static uint64_t task_check_of(lean_task_object * t) {
++    if (g_task_manager) return g_task_manager->check_of(t);
++    lean_task_imp * imp = t->m_imp.load(std::memory_order_relaxed);
++    return imp ? reinterpret_cast<lean_task_imp_tagged *>(imp)->m_check : 0;
++}
++
+ extern "C" LEAN_EXPORT void lean_init_task_manager_using(unsigned num_workers) {
+     lean_assert(g_task_manager == nullptr);
+ #if defined(LEAN_MULTI_THREAD)
+@@ -1345,7 +1431,8 @@
+ 
+ extern "C" LEAN_EXPORT uint8_t lean_io_get_task_state_core(b_obj_arg t) {
+     lean_task_object * o = lean_to_task(t);
+-    if (!o->m_imp.load(std::memory_order::relaxed))
++    // acquire, paired with `resolve_core`'s exchange: "finished" implies the value is visible
++    if (!o->m_imp.load(std::memory_order_acquire))
+         return 2; // finished
+     return g_task_manager->get_task_state(o);
+ }
+@@ -1398,6 +1485,7 @@
+ }
+ 
+ void deactivate_promise(lean_promise_object * promise) {
++    count_task_free(promise->m_result->m_value.load(std::memory_order_relaxed) ? TF_PROMISE_RESOLVED : TF_PROMISE_UNRESOLVED);
+     g_task_manager->resolve(promise->m_result, mk_option_none());
+     lean_dec_ref((lean_object *)promise->m_result);
+     lean_free_small_object((lean_object *)promise);

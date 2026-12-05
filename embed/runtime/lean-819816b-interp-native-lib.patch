@@ -1,0 +1,118 @@
+--- a/src/library/ir_interpreter.cpp	2026-08-21 10:26:01.000000000 +0000
++++ b/src/library/ir_interpreter.cpp	2026-11-29 13:09:43.430375735 +0000
+@@ -362,6 +362,32 @@
+ #endif
+ }
+ 
++/* leanfast: native code of library modules, loaded as a shared library by the embedder.
++ *
++ * The embedder may define two functions (weak here: absent in any other program, where nothing
++ * below changes behaviour):
++ *   lf_native_in_lib(addr)     addr lies in such a library;
++ *   lf_native_interp_only()    the calling thread must run library declarations from their IR,
++ *                              as a process without the library does. Asked once per interpreter.
++ * For an interpreter created while `lf_native_interp_only()` holds, a declaration whose symbol lies
++ * in a library has no native code: functions are interpreted, partial applications are interpreter
++ * stubs, constants are evaluated from IR. The process-wide symbol cache is unaffected: it records
++ * what `dlsym` finds, and the answer is narrowed per interpreter.
++ * `lf_native_hb_note()` is called when another interpreter looks up `IO.getNumHeartbeats`.
++ * `run_init` keeps the value of an `[init]` declaration with a library variable in that variable
++ * (typed as the variable is) and in `g_init_globals`, which is where interpreted code finds it.
++ */
++extern "C" __attribute__((weak)) uint8_t lf_native_in_lib(void * addr);
++extern "C" __attribute__((weak)) uint8_t lf_native_interp_only(void);
++/* Told when interpreted code that may run library code natively gets hold of the heartbeat count
++   (`IO.getNumHeartbeats`): that count is not the one a process without the library would see. */
++extern "C" __attribute__((weak)) void lf_native_hb_note(void);
++extern "C" object * lean_io_get_num_heartbeats();
++/* Marks an executable whose interpreter has this support (looked up by the embedder). */
++extern "C" LEAN_EXPORT uint8_t lean_lf_native_interp_support(void) { return 1; }
++
++static inline bool lf_in_lib(void * addr) { return lf_native_in_lib && lf_native_in_lib(addr); }
++
+ class interpreter;
+ LEAN_THREAD_PTR(interpreter, g_interpreter);
+ 
+@@ -395,6 +421,8 @@
+     options const & m_opts;
+     // if `false`, use IR code where possible
+     bool m_prefer_native;
++    // leanfast: library declarations have no native code for this interpreter
++    bool m_lib_interp_only;
+     struct constant_cache_entry {
+       bool m_is_scalar;
+       value m_val;
+@@ -823,8 +851,40 @@
+        });
+     }
+ 
+-    /** \brief Return cached lookup result for given unmangled function name in the current binary. */
++    /** \brief `lookup_symbol_core`, narrowed for native library code (leanfast): a symbol inside a library
++        counts only for an interpreter that may run library code, and only if it is the symbol of this
++        very declaration. The process-wide cache is keyed by name alone, so the name of a library
++        declaration, declared again by another module of some environment, would otherwise run the
++        library's code. The wrapper of an `extern` library declaration never counts: without the library
++        the call fails, and it must still fail. */
+     symbol_cache_entry lookup_symbol(name const & fn) {
++        auto it = m_symbol_cache.find(fn);
++        if (it != m_symbol_cache.end()) {
++            return it->second;
++        }
++        symbol_cache_entry e = lookup_symbol_core(fn);
++        if (!m_lib_interp_only && lf_native_hb_note && e.m_native.m_addr == reinterpret_cast<void *>(&lean_io_get_num_heartbeats)) {
++            lf_native_hb_note();
++        }
++        if (e.m_native.m_addr && lf_in_lib(e.m_native.m_addr) &&
++            (m_lib_interp_only || decl_tag(e.m_decl) == decl_kind::Extern || !is_symbol_of(fn, e.m_native))) {
++            e.m_native = {nullptr, false};
++            m_symbol_cache.erase(fn);
++            m_symbol_cache.insert({ fn, e });
++        }
++        return e;
++    }
++
++    bool is_symbol_of(name const & fn, native_symbol_cache_entry const & n) {
++        string_ref mangled = get_symbol_stem(m_env, fn);
++        if (n.m_boxed) {
++            return lookup_symbol_in_cur_exe(mk_mangled_boxed_name(mangled).data()) == n.m_addr;
++        }
++        return lookup_symbol_in_cur_exe(mangled.data()) == n.m_addr;
++    }
++
++    /** \brief Return cached lookup result for given unmangled function name in the current binary. */
++    symbol_cache_entry lookup_symbol_core(name const & fn) {
+         auto e = m_symbol_cache.find(fn);
+         if (e != m_symbol_cache.end()) {
+             return e->second;
+@@ -1045,6 +1105,7 @@
+ public:
+     explicit interpreter(elab_environment const & env, options const & opts) : m_env(env), m_opts(opts) {
+         m_prefer_native = opts.get_bool(*g_interpreter_prefer_native, LEAN_DEFAULT_INTERPRETER_PREFER_NATIVE);
++        m_lib_interp_only = lf_native_interp_only && lf_native_interp_only();
+     }
+ 
+     interpreter(interpreter const &) = delete;
+@@ -1132,8 +1193,21 @@
+                 object * o = io_result_get_value(r);
+                 mark_persistent(o);
+                 dec_ref(r);
+-                symbol_cache_entry e = lookup_symbol(decl);
+-                if (e.m_native.m_addr) {
++                symbol_cache_entry e = lookup_symbol_core(decl);
++                if (e.m_native.m_addr && lf_in_lib(e.m_native.m_addr)) {
++                    void * addr = e.m_native.m_addr;
++                    switch (decl_type(e.m_decl)) {
++                        case type::Float: *static_cast<double *>(addr) = lean_unbox_float(o); break;
++                        case type::Float32: *static_cast<float *>(addr) = lean_unbox_float32(o); break;
++                        case type::UInt8: *static_cast<uint8 *>(addr) = lean_unbox(o); break;
++                        case type::UInt16: *static_cast<uint16 *>(addr) = lean_unbox(o); break;
++                        case type::UInt32: *static_cast<uint32 *>(addr) = lean_unbox_uint32(o); break;
++                        case type::UInt64: *static_cast<uint64 *>(addr) = lean_unbox_uint64(o); break;
++                        case type::USize: *static_cast<size_t *>(addr) = lean_unbox_usize(o); break;
++                        default: *static_cast<object **>(addr) = o; break;
++                    }
++                    g_init_globals->insert({ decl, o });
++                } else if (e.m_native.m_addr) {
+                     *((object **)e.m_native.m_addr) = o;
+                 } else {
+                     g_init_globals->insert({ decl, o });

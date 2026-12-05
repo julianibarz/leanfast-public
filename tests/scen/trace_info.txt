@@ -1,0 +1,14 @@
+=== v1
+def f := 1
+set_option trace.Elab.info true
+def g := f
+=== v1-again elaborated=3
+def f := 1
+set_option trace.Elab.info true
+def g := f
+=== shifted
+-- a comment line that moves every position
+
+def f := 1
+set_option trace.Elab.info true
+def g := f

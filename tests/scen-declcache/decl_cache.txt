@@ -1,0 +1,29 @@
+=== first file=dc_a.lean declHits=0 declMisses=3
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+theorem big : work 2000 = 1999000 := by decide +kernel
+=== same-lemma-other-file file=dc_b.lean declHits=3 declMisses=0
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+theorem other_name : work 2000 = 1999000 := by decide +kernel
+=== other-header file=dc_c.lean declHits=0 declMisses=3
+import Std.Data.HashMap
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+theorem big : work 2000 = 1999000 := by decide +kernel
+=== dependency-changed file=dc_d.lean declHits=0 declMisses=3
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0 + 0
+theorem big : work 2000 = 1999000 := by decide +kernel
+=== limit-below file=dc_e.lean declHits=1 declMisses=2 code=1
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+set_option maxHeartbeats 176 in
+theorem big : work 2000 = 1999000 := by decide +kernel
+=== limit-just-above file=dc_f.lean declHits=2 declMisses=1 code=0
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+set_option maxHeartbeats 180 in
+theorem big : work 2000 = 1999000 := by decide +kernel
+=== limit-well-above file=dc_g.lean declHits=3 declMisses=0 code=0
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+set_option maxHeartbeats 400 in
+theorem big : work 2000 = 1999000 := by decide +kernel
+=== diagnostics file=dc_h.lean declHits=1 declMisses=0
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+set_option diagnostics true in
+theorem big : work 2000 = 1999000 := by decide +kernel

@@ -1,0 +1,87 @@
+=== v1
+import Lean
+open Lean Elab Command
+theorem foo (n : Nat) : n + 0 = n := by simp
+#check 1
+@[deprecated "use foo" (since := "2024-01-01")] theorem oldfoo : 1 = 1 := rfl
+private theorem secret : 2 = 2 := rfl
+theorem viaOld : 1 = 1 := oldfoo
+#print secret
+open Nat in
+theorem withOpen : succ 0 = 1 := by exact foo 1
+def bar (n : Nat) : Nat := if n = 0 then panic! "zero" else n
+#print bar
+=== remove-check neutralReplays=5
+import Lean
+open Lean Elab Command
+theorem foo (n : Nat) : n + 0 = n := by simp
+@[deprecated "use foo" (since := "2024-01-01")] theorem oldfoo : 1 = 1 := rfl
+private theorem secret : 2 = 2 := rfl
+theorem viaOld : 1 = 1 := oldfoo
+#print secret
+open Nat in
+theorem withOpen : succ 0 = 1 := by exact foo 1
+def bar (n : Nat) : Nat := if n = 0 then panic! "zero" else n
+#print bar
+=== blank-lines
+import Lean
+open Lean Elab Command
+
+
+theorem foo (n : Nat) : n + 0 = n := by simp
+#check 1
+@[deprecated "use foo" (since := "2024-01-01")] theorem oldfoo : 1 = 1 := rfl
+private theorem secret : 2 = 2 := rfl
+theorem viaOld : 1 = 1 := oldfoo
+#print secret
+open Nat in
+theorem withOpen : succ 0 = 1 := by exact foo 1
+def bar (n : Nat) : Nat := if n = 0 then panic! "zero" else n
+#print bar
+=== with-reader
+import Lean
+open Lean Elab Command
+theorem foo (n : Nat) : n + 0 = n := by simp
+#check 1
+@[deprecated "use foo" (since := "2024-01-01")] theorem oldfoo : 1 = 1 := rfl
+private theorem secret : 2 = 2 := rfl
+theorem viaOld : 1 = 1 := oldfoo
+#print secret
+open Nat in
+theorem withOpen : succ 0 = 1 := by exact foo 1
+def bar (n : Nat) : Nat := if n = 0 then panic! "zero" else n
+#print bar
+#eval show CoreM Unit from do
+  let r ← findDeclarationRanges? ``foo
+  IO.println (repr (r.map (·.range.pos)))
+=== reader-remove-check
+import Lean
+open Lean Elab Command
+theorem foo (n : Nat) : n + 0 = n := by simp
+@[deprecated "use foo" (since := "2024-01-01")] theorem oldfoo : 1 = 1 := rfl
+private theorem secret : 2 = 2 := rfl
+theorem viaOld : 1 = 1 := oldfoo
+#print secret
+open Nat in
+theorem withOpen : succ 0 = 1 := by exact foo 1
+def bar (n : Nat) : Nat := if n = 0 then panic! "zero" else n
+#print bar
+#eval show CoreM Unit from do
+  let r ← findDeclarationRanges? ``foo
+  IO.println (repr (r.map (·.range.pos)))
+=== reader-blank
+import Lean
+open Lean Elab Command
+
+theorem foo (n : Nat) : n + 0 = n := by simp
+@[deprecated "use foo" (since := "2024-01-01")] theorem oldfoo : 1 = 1 := rfl
+private theorem secret : 2 = 2 := rfl
+theorem viaOld : 1 = 1 := oldfoo
+#print secret
+open Nat in
+theorem withOpen : succ 0 = 1 := by exact foo 1
+def bar (n : Nat) : Nat := if n = 0 then panic! "zero" else n
+#print bar
+#eval show CoreM Unit from do
+  let r ← findDeclarationRanges? ``foo
+  IO.println (repr (r.map (·.range.pos)))

@@ -1,0 +1,49 @@
+=== v1-lean
+import Lean
+
+example (xs ys : List Nat) : (xs ++ ys).length = xs.length + ys.length := by exact?
+example (a b : Nat) (h : a < b) : a ≤ b := by apply?
+example (xs : List Nat) : (xs ++ []).length = xs.length := by rw?
+=== v2-lean-other
+import Lean
+
+example (a b : Nat) (h : a ≤ b) : a < b + 1 := by exact?
+example (n : Nat) : Lean.Name.anonymous.isAnonymous = true := by exact?
+=== v3-own-star-lemma indexReruns=1
+import Lean
+
+theorem anyEq {α : Sort u} (a b : α) (h : ∀ x y : α, x = y) : a = b := h a b
+theorem everything (p : Nat → Prop) (h : ∀ n, p n) (n : Nat) : p n := by exact?
+example (a b : Nat) (h : a ≤ b) : a < b + 1 := by exact?
+=== v4-init-only
+example (xs ys : List Nat) : (xs ++ ys).length = xs.length + ys.length := by exact?
+example (a b : Nat) (h : a ≤ b) : a < b + 1 := by exact?
+=== v5-lean-again
+import Lean
+
+example (a b : Nat) (h : a ≤ b) : a < b + 2 := by exact?
+example (n : Nat) : Lean.Name.anonymous.isAnonymous = true := by exact?
+=== v6-std-after-init-and-lean
+import Std
+
+example (m : Std.HashMap Nat Nat) (k v : Nat) : (m.insert k v).contains k = true := by exact?
+example (m : Std.HashMap Nat Nat) (k v : Nat) : (m.insert k v).size ≤ m.size + 1 := by exact?
+=== v7-init-after-std
+example (a b : Nat) (h : a ≤ b) : a < b + 1 := by exact?
+example (m : Nat) (k v : Nat) : m + k ≤ m + k + v := by exact?
+=== v8-user-macro indexReruns=1
+import Std
+
+macro "my_search" : tactic => `(tactic| exact?)
+example (m : Std.HashMap Nat Nat) (k v : Nat) : (m.insert k v).contains k = true := by my_search
+=== v9-term-form-and-first
+import Std
+
+example (m : Std.HashMap Nat Nat) (k : Nat) : (m.erase k).contains k = false := exact?%
+example (a b : Nat) (h : a ≤ b) : a < b + 1 := by first | omega | exact?
+=== v10-std-star-lemma indexReruns=1
+import Std
+
+theorem anyEq' {α : Sort u} (a b : α) (h : ∀ x y : α, x = y) : a = b := h a b
+example (m : Std.HashMap Nat Nat) (k v : Nat) : (m.insert k v).contains k = true := by exact?
+theorem everything' (p : Nat → Prop) (h : ∀ n, p n) (n : Nat) : p n := by exact?

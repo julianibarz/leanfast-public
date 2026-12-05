@@ -1,0 +1,18 @@
+=== v1 cancel=1500 within=8000 stuck=2 code=130
+def spin (n acc : Nat) : Nat :=
+  match n with
+  | 0 => acc
+  | n + 1 => spin n (acc ^^^ n)
+
+theorem before : True := trivial
+theorem stuck : spin 100000000 0 = 0 ∨ True := by native_decide
+theorem after : True := trivial
+=== short replayed=2 elaborated=3 code=0
+def spin (n acc : Nat) : Nat :=
+  match n with
+  | 0 => acc
+  | n + 1 => spin n (acc ^^^ n)
+
+theorem before : True := trivial
+theorem stuck : spin 1000 0 = 0 ∨ True := by native_decide
+theorem after : True := trivial

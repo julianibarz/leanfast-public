@@ -1,0 +1,22 @@
+--- a/src/page.c
++++ b/src/page.c
+@@ -978,6 +978,8 @@
+ // Note: in debug mode the size includes MI_PADDING_SIZE and might have overflowed.
+ // The `huge_alignment` is normally 0 but is set to a multiple of MI_SEGMENT_SIZE for
+ // very large requested alignments in which case we use a huge segment.
++extern "C" void lean_alloc_slow_path(void);  // compiled as C++ like the rest of the Lean runtime
++
+ void* _mi_malloc_generic(mi_heap_t* heap, size_t size, bool zero, size_t huge_alignment) mi_attr_noexcept
+ {
+   mi_assert_internal(heap != NULL);
+@@ -989,6 +991,10 @@
+   }
+   mi_assert_internal(mi_heap_is_initialized(heap));
+ 
++  // leanfast (Lean runtime series patch 5): the host may stop a given-up check here (object.cpp);
++  // nothing of mimalloc's is held yet
++  lean_alloc_slow_path();
++
+   // do administrative tasks every N generic mallocs
+   if mi_unlikely(++heap->generic_count >= 100) {
+     heap->generic_collect_count += heap->generic_count;

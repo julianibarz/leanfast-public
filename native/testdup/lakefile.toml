@@ -1,0 +1,10 @@
+name = "dup"
+defaultTargets = ["D", "Cache"]
+
+[[lean_lib]]
+name = "D"
+globs = ["D.+"]
+
+[[lean_lib]]
+name = "Cache"
+globs = ["Cache.+"]

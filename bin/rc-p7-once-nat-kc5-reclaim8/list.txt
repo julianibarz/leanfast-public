@@ -1,0 +1,161 @@
+# refs-free-tasks-p7-once: crates/lr-free/link/replaced-refs-free-tasks-p6.txt (copied below) plus once-defer (at the end).
+# refs-free-tasks on leanfast's patch-6 C/C++ base (bin/leanrt-p6 on audit d6e040c: series patches 1-6, the stop
+# window). As replaced-refs-free-tasks-p5.txt plus lean_stop_unsafe_here (leanrt feature stop-window), which must
+# read alloc-park's deferral counter. LEANRT_BASE=<p6 libleanrt.a>.
+@features free-tasks
+lean_init_task_manager
+lean_init_task_manager_using
+lean_finalize_task_manager
+_ZN4lean19scoped_task_managerC1Ej
+_ZN4lean19scoped_task_managerC2Ej
+_ZN4lean19scoped_task_managerD1Ev
+_ZN4lean19scoped_task_managerD2Ev
+lean_task_spawn_core
+lean_task_pure
+lean_task_map_core
+lean_task_bind_core
+lean_task_get
+lean_io_check_canceled_core
+lean_io_cancel_core
+lean_io_get_task_state_core
+lean_io_wait_any_core
+_ZN4lean16lean_promise_newEv
+_ZN4lean20lean_promise_resolveEP11lean_objectS1_
+lean_io_promise_new
+lean_io_promise_resolve
+lean_io_promise_result_opt
+lean_dec_ref_cold
+lean_mark_mt
+lean_mark_persistent
+lean_free_object
+lean_inc_ref_huge_n
+lean_alloc_object
+lean_task_check_get
+lean_task_check_set
+lean_task_check_set_observer
+lean_task_check_of
+lean_task_manager_lock_held
+lean_task_worker_parked
+# the allocator slow-path park itself (leanrt feature alloc-park): the patched object.cpp's copy inlines
+# its own check tag and task-manager lock, so it would never see lr-tasks' checks
+@features alloc-park
+lean_alloc_slow_path
+lean_alloc_park_defer_enter
+lean_alloc_park_defer_leave
+lean_alloc_parked_threads
+lean_alloc_park_deferrals
+@features refs refs-check-tag
+lean_st_mk_ref
+lean_st_ref_get
+lean_st_ref_set
+lean_st_ref_swap
+lean_st_ref_take
+lean_st_ref_ptr_eq
+@features stop-window
+lean_stop_unsafe_here
+
+# Closed-term once cells (leanrt feature once-defer, src/once.rs): the eight lean_*_once_cold inside
+# lean_alloc_park_defer_enter/_leave, so that an allocator park or a forced stop inside init() is deferred
+# (refused) until the cell is unlocked. Switch LEANRT_ONCE. Needs the deferral functions: a patch-5/6 base
+# (object.cpp) or feature alloc-park.
+@features once-defer
+lean_obj_once_cold
+lean_uint8_once_cold
+lean_uint16_once_cold
+lean_uint32_once_cold
+lean_uint64_once_cold
+lean_usize_once_cold
+lean_float32_once_cold
+lean_float_once_cold
+
+# kernel caches v4+v5 (libleancpp.a from link/build-leancpp.sh at this commit)
+@features kcache
+
+# lr-alloc with its fast paths in a separate object (leanrt feature alloc-split; runtime/docs/alloc.md, "Careful
+# stop"): the same five mimalloc entry points as replaced-alloc.txt, defined by the no-std hot object that
+# build-lib.sh puts in place of the stock member static.c.o (mimalloc), under that name, so that leanfast's
+# lean_text section takes it. Use instead of replaced-alloc.txt (append to runtime/link/replaced.txt).
+@features alloc-split
+mi_malloc_small
+mi_malloc
+mi_free
+mi_free_size
+mi_new_n
+# mimalloc's mi_collect, which leanfast's engine calls through a weak reference after each check and on idle
+# workers: defined by leanrt_rs.o (lr-alloc export.rs, feature split; purge.rs mi_collect_compat), listed so that
+# build-lib.sh keeps it global (as replaced-alloc-split.txt, 89cba33).
+mi_collect
+# per-check live bytes (lr_alloc_live_bytes, lr_alloc_tag_release)
+@features alloc-tags
+
+# lr-free's free loop inside leanfast's lean_text (leanrt feature free-split; runtime/docs/free.md, "Careful stop"):
+# lean_dec_ref_cold and lean_free_object are defined by the no-std hot object that build-lib.sh makes member
+# static.c.o, together with lr-alloc's fast paths. Append to a free-tasks list that also has
+# crates/lr-alloc/link/replaced-alloc-split.txt (both symbols are already in the free-tasks lists).
+@features free-split
+
+# ports-nat: the Nat/Int slow paths of object.cpp in Rust (crate lr-ports, src/nat.rs on the toolchain's
+# libgmp.a; symbols/nat.txt, the 53 C names; runtime/docs/ports.md). Append to a base list, e.g.
+#   cat crates/lr-free/link/replaced-refs-free-tasks-p6.txt crates/lr-ports/link/replaced-nat.txt > list.txt
+# Pure leaves: no lock, no state, no stop-window interaction (Rust text is outside lean_text, so a stop is
+# refused inside them, as it is inside GMP). The two C++ helpers (symbols/nat.cpp.txt) need ports-cpp and
+# are not part of this list.
+@features ports-nat
+lean_alloc_mpz
+lean_extract_mpz_value
+lean_cstr_to_nat
+lean_big_usize_to_nat
+lean_big_uint64_to_nat
+lean_nat_big_succ
+lean_nat_big_add
+lean_nat_big_sub
+lean_nat_big_mul
+lean_nat_overflow_mul
+lean_nat_big_div
+lean_nat_big_div_exact
+lean_nat_big_mod
+lean_nat_big_eq
+lean_nat_big_le
+lean_nat_big_lt
+lean_nat_big_land
+lean_nat_big_lor
+lean_nat_big_xor
+lean_nat_shiftl
+lean_nat_big_shiftr
+lean_nat_pow
+lean_nat_gcd
+lean_nat_log2
+lean_nat_size_in_bytes
+lean_big_int_to_nat
+lean_cstr_to_int
+lean_big_int_to_int
+lean_big_size_t_to_int
+lean_big_int64_to_int
+lean_int_big_neg
+lean_int_big_add
+lean_int_big_sub
+lean_int_big_mul
+lean_int_big_div
+lean_int_big_div_exact
+lean_int_big_mod
+lean_int_big_ediv
+lean_int_big_emod
+lean_int_big_eq
+lean_int_big_le
+lean_int_big_lt
+lean_int_big_nonneg
+lean_uint8_of_big_nat
+lean_uint16_of_big_nat
+lean_uint32_of_big_nat
+lean_uint64_of_big_nat
+lean_usize_of_big_nat
+lean_int8_of_big_int
+lean_int16_of_big_int
+lean_int32_of_big_int
+lean_int64_of_big_int
+lean_isize_of_big_int
+# tasks-collect: pool workers call lr_alloc_thread_collect() before they sleep (lr-tasks alloc-collect, docs/tasks.md)
+@features tasks-collect
+
+# Wholesale reclaim of a stopped check (runtime/docs/reclaim.md), including threads blocked in task waits (section 9)
+@features tag-reclaim

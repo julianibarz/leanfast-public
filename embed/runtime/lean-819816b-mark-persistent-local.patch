@@ -1,0 +1,109 @@
+--- a/src/runtime/object.cpp
++++ b/src/runtime/object.cpp
+@@ -650,6 +650,106 @@
+ }
+ 
+ // =======================================
++// Mark Persistent, this thread's objects only (leanfast)
++//
++// `lean_mark_persistent` stores rc 0 into every object of the closure with a plain store, MT ones
++// included; another thread holding an MT object of that closure can be in the middle of an atomic
++// increment or decrement on it, which the plain store loses or turns into a positive (ST) count.
++// This variant converts only ST objects (rc > 0: reachable from this thread alone, so a plain store
++// cannot race) and stops at MT ones (rc < 0) without touching them: they stay counted, and the count
++// held by a converted parent is kept forever (a leak bounded by the marked closure, never a free).
++// The closure stays sound for sharing: by the runtime's invariant an MT or persistent object only
++// points to MT or persistent objects, so after this call every converted object points to persistent
++// or MT objects only. Tasks with a task manager entry and the task inside a promise are MT and are
++// never converted; an ST task is a pure one (m_imp null), whose value is visited directly. Returns the
++// number of MT objects it stopped at (each counted once per reference that reached it).
++
++LEAN_THREAD_PTR(buffer<object*>, g_mark_local_todo);
++
++static obj_res mark_persistent_local_fn(obj_arg o) {
++    g_mark_local_todo->push_back(o);
++    return lean_box(0);
++}
++
++extern "C" LEAN_EXPORT size_t lean_mark_persistent_local(object * o) {
++    buffer<object*> todo;
++    buffer<object*> * saved = g_mark_local_todo;
++    g_mark_local_todo = &todo;
++    size_t stopped = 0;
++    todo.push_back(o);
++    while (!todo.empty()) {
++        object * o = todo.back();
++        todo.pop_back();
++        if (o == nullptr || lean_is_scalar(o)) continue;
++        if (lean_is_mt(o)) { stopped++; continue; }
++        if (!lean_is_st(o)) continue; // persistent already
++        lean_internal_set_rc(o, 0);
++#if defined(__has_feature)
++#if __has_feature(address_sanitizer)
++        __lsan_ignore_object(o);
++#endif
++#endif
++        uint8_t tag = lean_ptr_tag(o);
++        if (tag <= LeanMaxCtorTag) {
++            object ** it  = lean_ctor_obj_cptr(o);
++            object ** end = it + lean_ctor_num_objs(o);
++            for (; it != end; ++it) todo.push_back(*it);
++        } else {
++            switch (tag) {
++            case LeanScalarArray:
++            case LeanString:
++            case LeanMPZ:
++                break;
++            case LeanExternal: {
++                object * fn = lean_alloc_closure((void*)mark_persistent_local_fn, 1, 0);
++                lean_to_external(o)->m_class->m_foreach(lean_to_external(o)->m_data, fn);
++                lean_dec(fn);
++                break;
++            }
++            case LeanTask:
++                // ST, so a pure task (alloc_task(v)): its value is set and no worker sees it.
++                lean_assert(lean_to_task(o)->m_imp == nullptr);
++                todo.push_back(lean_to_task(o)->m_value);
++                break;
++            case LeanPromise:
++                todo.push_back((lean_object *)lean_to_promise(o)->m_result);
++                break;
++            case LeanClosure: {
++                object ** it  = lean_closure_arg_cptr(o);
++                object ** end = it + lean_closure_num_fixed(o);
++                for (; it != end; ++it) todo.push_back(*it);
++                break;
++            }
++            case LeanArray: {
++                object ** it  = lean_array_cptr(o);
++                object ** end = it + lean_array_size(o);
++                for (; it != end; ++it) todo.push_back(*it);
++                break;
++            }
++            case LeanThunk:
++                if (object * c = lean_to_thunk(o)->m_closure) todo.push_back(c);
++                if (object * v = lean_to_thunk(o)->m_value) todo.push_back(v);
++                break;
++            case LeanRef:
++                if (object * v = lean_to_ref(o)->m_value) todo.push_back(v);
++                break;
++            default:
++                lean_unreachable();
++                break;
++            }
++        }
++    }
++    g_mark_local_todo = saved;
++    return stopped;
++}
++
++/* `Runtime.markPersistent`'s calling convention (an owned value, returned), for an `@[extern]`. */
++extern "C" LEAN_EXPORT obj_res lean_runtime_mark_persistent_local(obj_arg a) {
++    lean_mark_persistent_local(a);
++    return a;
++}
++
++// =======================================
+ // Mark MT
+ 
+ extern "C" void lean_mark_mt(object * o);

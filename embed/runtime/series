@@ -1,0 +1,10 @@
+# Patches to Lean v4.33.1 (lean4 819816b), applied in this order with `patch -p1` from the lean4 root.
+# Every src/runtime/*.cpp (and uv/*.cpp) a patch touches is recompiled and replaces its member of
+# libleanrt.a. mimalloc-2.2.3-*.patch apply inside mimalloc v2.2.3 (MIMALLOC_SRC); static.c.o is rebuilt.
+lean-819816b-task-check-tag.patch
+lean-819816b-p0a-task-free.patch
+lean-819816b-p0b-promise-drop.patch
+lean-819816b-mark-persistent-local.patch
+lean-819816b-alloc-slow-park.patch
+mimalloc-2.2.3-alloc-slow-park.patch
+lean-819816b-stop-window.patch

@@ -1,0 +1,3 @@
+#!/bin/bash
+# `bv_decide` runs the `cadical` next to the running server (libexec/leanfastd): the toolchain's.
+exec "${LF_TOOLCHAIN:?}/bin/cadical" "$@"

@@ -1,0 +1,197 @@
+diff -ruN a/src/checker/mod.rs b/src/checker/mod.rs
+--- a/src/checker/mod.rs	2026-11-27 19:32:46.000000000 +0000
++++ b/src/checker/mod.rs	2026-11-28 23:40:24.151775110 +0000
+@@ -347,7 +347,7 @@
+             return Err(self.decline(Budget::Arena));
+         }
+         self.reset_declaration_state();
+-        let d: Declar<'t> = self.ctx.store.declars[idx as usize];
++        let d: Declar<'t> = self.ctx.store.declar(idx);
+         self.uparams = d.uparams();
+         self.limit = idx;
+         match d {
+@@ -644,7 +644,7 @@
+     #[inline]
+     fn declar(&self, n: NamePtr<'t>) -> Option<Declar<'t>> {
+         let i = n.decl_idx()?;
+-        (i < self.limit).then(|| self.ctx.store.declars[i as usize])
++        (i < self.limit).then(|| self.ctx.store.declar(i))
+     }
+ 
+     #[inline]
+diff -ruN a/src/import/importer.rs b/src/import/importer.rs
+--- a/src/import/importer.rs	2026-11-27 19:32:46.000000000 +0000
++++ b/src/import/importer.rs	2026-11-28 23:40:24.152919614 +0000
+@@ -973,6 +973,8 @@
+             names,
+             stats: self.stats,
+             deps,
++            base: None,
++            offset: 0,
+         };
+         super::primitives::check(&store)?;
+         Ok(store)
+diff -ruN a/src/term/ctx.rs b/src/term/ctx.rs
+--- a/src/term/ctx.rs	2026-11-27 19:32:46.000000000 +0000
++++ b/src/term/ctx.rs	2026-11-28 23:40:24.156057791 +0000
+@@ -45,7 +45,7 @@
+     }
+ 
+     pub fn name(&mut self, n: Name<'t>) -> NamePtr<'t> {
+-        if let Some(p) = self.store.dag.find_name(&n) {
++        if let Some(p) = self.store.find_name(&n) {
+             return p;
+         }
+         self.dag.intern_name(self.arena, n)
+@@ -56,7 +56,7 @@
+     }
+ 
+     pub fn string(&mut self, s: &str) -> StringPtr<'t> {
+-        if let Some(p) = self.store.dag.find_str(s) {
++        if let Some(p) = self.store.find_str(s) {
+             return p;
+         }
+         self.dag.intern_str(self.arena, s)
+@@ -69,7 +69,7 @@
+     }
+ 
+     pub fn level(&mut self, l: Level<'t>) -> LevelPtr<'t> {
+-        if let Some(p) = self.store.dag.find_level(&l) {
++        if let Some(p) = self.store.find_level(&l) {
+             return p;
+         }
+         self.dag.intern_level(self.arena, l)
+@@ -104,14 +104,14 @@
+     }
+ 
+     pub fn levels(&mut self, ls: &[LevelPtr<'t>]) -> LevelsPtr<'t> {
+-        if let Some(p) = self.store.dag.find_levels(ls) {
++        if let Some(p) = self.store.find_levels(ls) {
+             return p;
+         }
+         self.dag.intern_levels(self.arena, ls)
+     }
+ 
+     pub fn nat(&mut self, n: BigUint) -> BigUintPtr<'t> {
+-        if let Some(p) = self.store.dag.find_nat(&n) {
++        if let Some(p) = self.store.find_nat(&n) {
+             return p;
+         }
+         self.dag.intern_nat(self.arena, n)
+diff -ruN a/src/term/intern.rs b/src/term/intern.rs
+--- a/src/term/intern.rs	2026-11-27 19:32:46.000000000 +0000
++++ b/src/term/intern.rs	2026-11-28 23:40:24.156220801 +0000
+@@ -357,4 +357,77 @@
+     pub deps: Option<Deps<'a>>,
+     /// Inductives carry format 3.2.0 flags, which the reference kernel cannot honour.
+     pub flagged: bool,
++    /// A store this one extends: it holds declarations `0..offset` and every node it interned,
++    /// and `declars[i]` here is declaration `offset + i`.
++    pub base: Option<&'a Store<'a>>,
++    pub offset: u32,
++}
++
++impl<'a> Store<'a> {
++    #[inline]
++    pub fn declar(&self, idx: u32) -> Declar<'a> {
++        match self.base {
++            Some(b) if idx < self.offset => b.declars[idx as usize],
++            _ => self.declars[(idx - self.offset) as usize],
++        }
++    }
++
++    #[inline]
++    pub fn find_name<'b>(&self, n: &Name<'b>) -> Option<NamePtr<'a>>
++    where
++        'a: 'b,
++    {
++        if let Some(b) = self.base
++            && let Some(p) = b.dag.find_name(n)
++        {
++            return Some(p);
++        }
++        self.dag.find_name(n)
++    }
++
++    #[inline]
++    pub fn find_str(&self, s: &str) -> Option<StringPtr<'a>> {
++        if let Some(b) = self.base
++            && let Some(p) = b.dag.find_str(s)
++        {
++            return Some(p);
++        }
++        self.dag.find_str(s)
++    }
++
++    #[inline]
++    pub fn find_level<'b>(&self, l: &Level<'b>) -> Option<LevelPtr<'a>>
++    where
++        'a: 'b,
++    {
++        if let Some(b) = self.base
++            && let Some(p) = b.dag.find_level(l)
++        {
++            return Some(p);
++        }
++        self.dag.find_level(l)
++    }
++
++    #[inline]
++    pub fn find_levels<'b>(&self, ls: &[LevelPtr<'b>]) -> Option<LevelsPtr<'a>>
++    where
++        'a: 'b,
++    {
++        if let Some(b) = self.base
++            && let Some(p) = b.dag.find_levels(ls)
++        {
++            return Some(p);
++        }
++        self.dag.find_levels(ls)
++    }
++
++    #[inline]
++    pub fn find_nat(&self, n: &BigUint) -> Option<BigUintPtr<'a>> {
++        if let Some(b) = self.base
++            && let Some(p) = b.dag.find_nat(n)
++        {
++            return Some(p);
++        }
++        self.dag.find_nat(n)
++    }
+ }
+diff -ruN a/src/value_checker/decl.rs b/src/value_checker/decl.rs
+--- a/src/value_checker/decl.rs	2026-11-27 19:32:46.000000000 +0000
++++ b/src/value_checker/decl.rs	2026-11-28 23:40:24.156811364 +0000
+@@ -18,7 +18,7 @@
+ 
+     fn check_in(&mut self, idx: u32) -> R<()> {
+         self.ensure_arena()?;
+-        let d = self.ctx.store.declars[idx as usize];
++        let d = self.ctx.store.declar(idx);
+         self.uparams = d.uparams();
+         self.included.clear();
+         self.limit = idx;
+diff -ruN a/src/value_checker/mod.rs b/src/value_checker/mod.rs
+--- a/src/value_checker/mod.rs	2026-11-27 19:32:46.000000000 +0000
++++ b/src/value_checker/mod.rs	2026-11-28 23:40:24.157197363 +0000
+@@ -360,7 +360,7 @@
+     #[inline]
+     fn declar(&self, n: NamePtr<'t>) -> Option<Declar<'t>> {
+         let i = n.decl_idx()?;
+-        (i < self.limit).then(|| self.ctx.store.declars[i as usize])
++        (i < self.limit).then(|| self.ctx.store.declar(i))
+     }
+ 
+     #[inline]
+diff -ruN a/src/value_checker/session.rs b/src/value_checker/session.rs
+--- a/src/value_checker/session.rs	2026-11-27 19:32:46.000000000 +0000
++++ b/src/value_checker/session.rs	2026-11-28 23:40:24.157254298 +0000
+@@ -128,7 +128,7 @@
+         native_only: bool,
+     ) -> Result<CheckPath, Failure> {
+         let store = self.store;
+-        if bridged(store.declars[idx as usize]) {
++        if bridged(store.declar(idx)) {
+             let (r, steps) =
+                 checker::check_shared(store, &self.arena, idx, limits, adapter.as_deref_mut());
+             if arena_exhausted(&r, native_only || store.flagged) {

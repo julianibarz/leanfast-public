@@ -1,0 +1,82 @@
+=== terms file=dp_0.lean splitDecls=6
+def isPrime (n : Nat) : Bool := 2 ≤ n && (List.range n).all fun d => d < 2 || n % d != 0
+
+def twinList (k : Nat) : List Nat := (List.range k).filter fun n => isPrime n && isPrime (n + 2)
+
+def admissible (n c : Nat) : Prop := (List.range n).countP isPrime = c ∧ (List.range n).length = n
+
+set_option maxRecDepth 2048 in
+theorem term_0 : admissible 30 10 := by
+  unfold admissible
+  constructor <;> decide
+
+set_option maxRecDepth 2048 in
+theorem term_1 : admissible 31 10 := by
+  unfold admissible
+  constructor <;> decide
+
+set_option maxRecDepth 2048 in
+theorem term_2 : admissible 32 11 := by
+  unfold admissible
+  constructor <;> decide
+
+set_option maxRecDepth 2048 in
+theorem term_3 : admissible 33 11 := by
+  unfold admissible
+  constructor <;> decide
+
+set_option maxRecDepth 2048 in
+theorem term_4 : admissible 34 11 := by
+  unfold admissible
+  constructor <;> decide
+
+set_option maxRecDepth 2048 in
+theorem term_5 : admissible 35 11 := by
+  unfold admissible
+  constructor <;> decide
+
+=== longer-block file=dp_1.lean splitDecls=1
+def isPrime (n : Nat) : Bool := 2 ≤ n && (List.range n).all fun d => d < 2 || n % d != 0
+
+def twinList (k : Nat) : List Nat := (List.range k).filter fun n => isPrime n && isPrime (n + 2)
+
+def admissible (n c : Nat) : Prop := (List.range n).countP isPrime = c ∧ (List.range n).length = n
+
+theorem mixed : twinList 30 = [3, 5, 11, 17] ∧ (2 + 2 = 4) ∧ admissible 33 11 := by
+  refine ⟨?_, ?_, ?_⟩
+  · decide
+  · rfl
+  · unfold admissible
+    exact ⟨by decide, by decide⟩
+=== remainder-rejected file=dp_2.lean splitDecls=0 code=1
+import Lean
+open Lean Elab Tactic
+
+elab "bad" : tactic => do (← getMainGoal).assign (mkConst ``True.intro)
+
+def isPrime (n : Nat) : Bool := 2 ≤ n && (List.range n).all fun d => d < 2 || n % d != 0
+
+def twinList (k : Nat) : List Nat := (List.range k).filter fun n => isPrime n && isPrime (n + 2)
+
+def admissible (n c : Nat) : Prop := (List.range n).countP isPrime = c ∧ (List.range n).length = n
+
+theorem T : twinList 30 = [3, 5, 11, 17] ∧ False := by
+  refine ⟨?_, ?_⟩
+  · decide
+  · bad
+
+#print axioms T
+=== terms-one-false file=dp_3.lean splitDecls=2 code=1
+def isPrime (n : Nat) : Bool := 2 ≤ n && (List.range n).all fun d => d < 2 || n % d != 0
+
+def twinList (k : Nat) : List Nat := (List.range k).filter fun n => isPrime n && isPrime (n + 2)
+
+def admissible (n c : Nat) : Prop := (List.range n).countP isPrime = c ∧ (List.range n).length = n
+
+theorem term_a : admissible 31 10 := by
+  unfold admissible
+  constructor <;> decide
+
+theorem term_b : admissible 32 12 := by
+  unfold admissible
+  constructor <;> decide

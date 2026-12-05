@@ -1,0 +1,21 @@
+=== v1
+theorem A : ∃ n : Nat, n = n :=
+  let rec f : Nat → Nat := fun n => n + 1
+  ⟨f 0, rfl⟩
+theorem B : A.f 0 = 1 := by rfl
+example : A.f 0 = 1 := _root_.B
+#print axioms B
+=== v2
+theorem A : ∃ n : Nat, n = n :=
+  ⟨0, rfl⟩
+theorem B : A.f 0 = 1 := by rfl
+example : A.f 0 = 1 := _root_.B
+#print axioms B
+=== v3-back
+theorem A : ∃ n : Nat, n = n :=
+  let rec f : Nat → Nat := fun n => n + 1
+  ⟨f 0, rfl⟩
+theorem B : A.f 0 = 1 := by rfl
+example : A.f 0 = 1 := _root_.B
+#print axioms B
+-- again

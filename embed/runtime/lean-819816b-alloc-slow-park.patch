@@ -1,0 +1,265 @@
+--- a/src/runtime/io.cpp
++++ b/src/runtime/io.cpp
+@@ -57,6 +57,10 @@
+ #include <dirent.h>
+ #endif
+ 
++/* leanfast (series patch 5): no park on the allocator's slow path while held (object.cpp). */
++extern "C" void lean_alloc_park_defer_enter();
++extern "C" void lean_alloc_park_defer_leave();
++
+ namespace lean {
+ 
+ extern "C" LEAN_EXPORT void lean_io_result_show_error(b_obj_arg r) {
+@@ -1479,8 +1483,10 @@
+         atomic<object *> * val_addr = mt_ref_val_addr(ref);
+         while (true) {
+             object * val = val_addr->exchange(nullptr);
+-            if (val != nullptr)
++            if (val != nullptr) {
++                lean_alloc_park_defer_enter();  // others spin on this ref until it is set again
+                 return val;
++            }
+         }
+     } else {
+         object * val = lean_to_ref(ref)->m_value;
+@@ -1502,6 +1508,8 @@
+         object * old_a = val_addr->exchange(a);
+         if (old_a != nullptr)
+             dec(old_a);
++        else
++            lean_alloc_park_defer_leave();  // the end of a take/set pair (modify)
+         return box(0);
+     } else {
+         if (lean_to_ref(ref)->m_value != nullptr)
+--- a/src/runtime/mutex.cpp
++++ b/src/runtime/mutex.cpp
+@@ -10,6 +10,10 @@
+ #include "runtime/object.h"
+ #include "runtime/thread.h"
+ 
++/* leanfast (series patch 5): no park on the allocator's slow path while held (object.cpp). */
++extern "C" void lean_alloc_park_defer_enter();
++extern "C" void lean_alloc_park_defer_leave();
++
+ namespace lean {
+ 
+ static lean_external_class * g_basemutex_external_class = nullptr;
+@@ -28,15 +32,18 @@
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basemutex_lock(b_obj_arg mtx) {
+     basemutex_get(mtx)->lock();
++    lean_alloc_park_defer_enter();
+     return box(0);
+ }
+ 
+ extern "C" LEAN_EXPORT uint8_t lean_io_basemutex_try_lock(b_obj_arg mtx) {
+     bool success = basemutex_get(mtx)->try_lock();
++    if (success) lean_alloc_park_defer_enter();
+     return success;
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basemutex_unlock(b_obj_arg mtx) {
++    lean_alloc_park_defer_leave();
+     basemutex_get(mtx)->unlock();
+     return box(0);
+ }
+@@ -88,15 +95,18 @@
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_baserecmutex_lock(b_obj_arg mtx) {
+     baserecmutex_get(mtx)->lock();
++    lean_alloc_park_defer_enter();
+     return box(0);
+ }
+ 
+ extern "C" LEAN_EXPORT uint8_t lean_io_baserecmutex_try_lock(b_obj_arg mtx) {
+     bool success = baserecmutex_get(mtx)->try_lock();
++    if (success) lean_alloc_park_defer_enter();
+     return success;
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_baserecmutex_unlock(b_obj_arg mtx) {
++    lean_alloc_park_defer_leave();
+     baserecmutex_get(mtx)->unlock();
+     return box(0);
+ }
+@@ -117,30 +127,36 @@
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basesharedmutex_write(b_obj_arg mtx) {
+     basesharedmutex_get(mtx)->lock();
++    lean_alloc_park_defer_enter();
+     return box(0);
+ }
+ 
+ extern "C" LEAN_EXPORT uint8_t lean_io_basesharedmutex_try_write(b_obj_arg mtx) {
+     bool success = basesharedmutex_get(mtx)->try_lock();
++    if (success) lean_alloc_park_defer_enter();
+     return success;
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basesharedmutex_unlock_write(b_obj_arg mtx) {
++    lean_alloc_park_defer_leave();
+     basesharedmutex_get(mtx)->unlock();
+     return box(0);
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basesharedmutex_read(b_obj_arg mtx) {
+     basesharedmutex_get(mtx)->lock_shared();
++    lean_alloc_park_defer_enter();
+     return box(0);
+ }
+ 
+ extern "C" LEAN_EXPORT uint8_t lean_io_basesharedmutex_try_read(b_obj_arg mtx) {
+     bool success = basesharedmutex_get(mtx)->try_lock_shared();
++    if (success) lean_alloc_park_defer_enter();
+     return success;
+ }
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_basesharedmutex_unlock_read(b_obj_arg mtx) {
++    lean_alloc_park_defer_leave();
+     basesharedmutex_get(mtx)->unlock_shared();
+     return box(0);
+ }
+--- a/src/runtime/object.cpp
++++ b/src/runtime/object.cpp
+@@ -18,6 +18,9 @@
+ #include "runtime/debug.h"
+ #include "runtime/hash.h"
+ #include "runtime/flet.h"
++#include <unistd.h>
++#include <sys/syscall.h>
++#include <linux/futex.h>
+ #include "runtime/interrupt.h"
+ #include "runtime/buffer.h"
+ #include "runtime/io.h"
+@@ -947,6 +950,9 @@
+     scoped_current_task_object(lean_task_object * t):flet(g_current_task_object, t) {}
+ };
+ 
++/* leanfast (series patch 5): set on the task manager's standard workers. */
++LEAN_THREAD_VALUE(bool, g_alloc_std_worker, false);
++
+ class task_manager {
+     mutex                                         m_mutex;
+     std::vector<std::unique_ptr<lthread>>         m_std_workers;
+@@ -1026,6 +1032,7 @@
+ 
+         m_std_workers.emplace_back(new lthread([this]() {
+             save_stack_info(false);
++            g_alloc_std_worker = true;
+             unique_lock<mutex> lock(m_mutex);
+             m_idle_std_workers++;
+             while (true) {
+@@ -1170,6 +1177,23 @@
+     }
+ 
+ public:
++    /* leanfast (series patch 5): this standard worker is being parked for good on the allocator's
++       slow path. Exactly what `wait_for` does for a worker that blocks: one more worker is allowed,
++       and an idle one is woken or a new one started, so the pool keeps its size. */
++    void std_worker_parked() {
++        unique_lock<mutex> lock(m_mutex);
++        m_max_std_workers++;
++        if (m_idle_std_workers == 0)
++            spawn_worker();
++        else
++            m_queue_cv.notify_one();
++    }
++
++    /* Whether the calling thread holds `m_mutex` (glibc records the owner of a default mutex). */
++    bool mutex_held_by_this_thread() {
++        return m_mutex.native_handle()->__data.__owner == (int)syscall(SYS_gettid);
++    }
++
+     task_manager(unsigned max_std_workers):
+         m_max_std_workers(max_std_workers) {
+         char const * e = std::getenv("LEANFAST_TASK_FREE_LOCKED");
+@@ -1333,6 +1357,62 @@
+ 
+ static task_manager * g_task_manager = nullptr;
+ 
++// =======================================
++// leanfast (series patch 5): stop a given-up check from growing, on the allocator's slow path.
++//
++// mimalloc calls `lean_alloc_slow_path` at the entry of `_mi_malloc_generic`, the path taken when the
++// thread's current page has no free block left (about once per page of small objects, and before
++// every fresh page, segment or OS mapping); the fast path is not touched. With no host hook, or on a
++// thread whose check tag is 0, that is one test. Otherwise the host's `lf_alloc_slow_hook(tag)`
++// says whether the check is given up; if so the thread parks for good in a futex wait, keeping
++// what it has allocated (until the process restarts) but taking no more.
++//
++// It does not park while the thread may hold something other threads wait for: the task manager's
++// mutex, a Lean `BaseMutex`/`BaseRecMutex`/`BaseSharedMutex` (mutex.cpp), the event loop's lock
++// (uv/event_loop.cpp), or an MT `ST.Ref` it has taken (`modify`/`modifyGet`: other threads would
++// spin in `lean_st_ref_get` for ever; io.cpp). Those regions count in `g_alloc_park_defer`
++// (`lean_alloc_park_defer_enter`/`_leave`, also for a replacement task manager); the park is
++// deferred to the next slow-path call outside them. A parked standard worker is replaced
++// (`task_manager::std_worker_parked`).
++
++extern "C" __attribute__((weak, visibility("default"))) int lf_alloc_slow_hook(uint64_t check_tag);
++LEAN_THREAD_VALUE(unsigned, g_alloc_park_defer, 0);
++static std::atomic<uint64_t> g_alloc_parked{0};
++static std::atomic<uint64_t> g_alloc_park_deferred{0};
++
++extern "C" LEAN_EXPORT void lean_alloc_park_defer_enter() { g_alloc_park_defer++; }
++extern "C" LEAN_EXPORT void lean_alloc_park_defer_leave() { if (g_alloc_park_defer) g_alloc_park_defer--; }
++/* Threads parked so far, and slow-path calls whose park was deferred. */
++extern "C" LEAN_EXPORT uint64_t lean_alloc_parked_threads() { return g_alloc_parked.load(std::memory_order_relaxed); }
++extern "C" LEAN_EXPORT uint64_t lean_alloc_park_deferrals() { return g_alloc_park_deferred.load(std::memory_order_relaxed); }
++
++static int g_alloc_park_word = 0;
++
++/* The task manager's part, as two entry points a replacement task manager provides too: whether the
++   calling thread holds the manager's lock, and "this thread parks for good; if it is a pool worker,
++   let the pool start another" (called with no lock held). */
++extern "C" LEAN_EXPORT bool lean_task_manager_lock_held() {
++    return g_task_manager && g_task_manager->mutex_held_by_this_thread();
++}
++extern "C" LEAN_EXPORT void lean_task_worker_parked() {
++    if (g_alloc_std_worker && g_task_manager)
++        g_task_manager->std_worker_parked();
++}
++
++extern "C" LEAN_EXPORT void lean_alloc_slow_path() {
++    if (LEAN_LIKELY(!lf_alloc_slow_hook)) return;
++    uint64_t tag = lean_task_check_get();
++    if (tag == 0 || !lf_alloc_slow_hook(tag)) return;
++    if (g_alloc_park_defer || lean_task_manager_lock_held()) {
++        g_alloc_park_deferred.fetch_add(1, std::memory_order_relaxed);
++        return;
++    }
++    g_alloc_parked.fetch_add(1, std::memory_order_relaxed);
++    lean_task_worker_parked();
++    while (true)
++        syscall(SYS_futex, &g_alloc_park_word, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
++}
++
+ static uint64_t task_check_of(lean_task_object * t) {
+     if (g_task_manager) return g_task_manager->check_of(t);
+     lean_task_imp * imp = t->m_imp.load(std::memory_order_relaxed);
+--- a/src/runtime/uv/event_loop.cpp
++++ b/src/runtime/uv/event_loop.cpp
+@@ -17,6 +17,10 @@
+ to continue its execution.
+ */
+ 
++/* leanfast (series patch 5): no park on the allocator's slow path while held (object.cpp). */
++extern "C" void lean_alloc_park_defer_enter();
++extern "C" void lean_alloc_park_defer_leave();
++
+ namespace lean {
+ #ifndef LEAN_EMSCRIPTEN
+ using namespace std;
+@@ -71,10 +75,12 @@
+         uv_mutex_lock(&event_loop->mutex);
+         event_loop->n_waiters--;
+     }
++    lean_alloc_park_defer_enter();
+ }
+ 
+ // Unlock event loop
+ void event_loop_unlock(event_loop_t * event_loop) {
++    lean_alloc_park_defer_leave();
+     if (event_loop->n_waiters == 0) {
+         uv_cond_signal(&event_loop->cond_var);
+     }

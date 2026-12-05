@@ -1,0 +1,19 @@
+[package]
+name = "lf-lean"
+version = "0.1.0"
+edition = "2021"
+description = "Lean's elaborator (the leanfast check engine) hosted inside a Rust process"
+build = "build.rs"
+# Lets the crate that builds the final binary read DEP_LFENGINE_LEAN_LIB_DIR for its rpath.
+links = "lfengine"
+
+[dependencies]
+libc = "0.2"
+lf-core = { path = "../rust/lf-core" }
+
+[[bin]]
+name = "lfembed"
+path = "src/bin/lfembed.rs"
+
+[profile.release]
+debug = 1

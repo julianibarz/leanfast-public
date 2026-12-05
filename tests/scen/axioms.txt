@@ -1,0 +1,101 @@
+=== v1
+def f (n : Nat) : Nat := n + 1
+
+theorem A (n : Nat) : 0 < f n := by
+  unfold f
+  omega
+
+theorem B (n : Nat) : 0 < f (f n) := A _
+
+#print axioms B
+=== v1-again
+def f (n : Nat) : Nat := n + 1
+
+theorem A (n : Nat) : 0 < f n := by
+  unfold f
+  omega
+
+theorem B (n : Nat) : 0 < f (f n) := A _
+
+#print axioms B
+=== A-sorry
+def f (n : Nat) : Nat := n + 1
+
+theorem A (n : Nat) : 0 < f n := by
+  sorry
+
+theorem B (n : Nat) : 0 < f (f n) := A _
+
+#print axioms B
+=== A-simp
+def f (n : Nat) : Nat := n + 1
+
+theorem A (n : Nat) : 0 < f n := by
+  simp [f]
+
+theorem B (n : Nat) : 0 < f (f n) := A _
+
+#print axioms B
+=== A-decide-comment
+def f (n : Nat) : Nat := n + 1
+
+-- a comment before A
+theorem A (n : Nat) : 0 < f n := by
+  simp [f]
+
+-- and one before B
+
+theorem B (n : Nat) : 0 < f (f n) := A _
+
+#print axioms B
+#print axioms A
+=== print-thm
+def f (n : Nat) : Nat := n + 1
+
+-- a comment before A
+theorem A (n : Nat) : 0 < f n := by
+  unfold f; omega
+
+-- and one before B
+
+theorem B (n : Nat) : 0 < f (f n) := A _
+
+#print axioms B
+#print A
+=== axiom-added
+def f (n : Nat) : Nat := n + 1
+
+axiom cheat : False
+
+theorem A (n : Nat) : 0 < f n := cheat.elim
+
+theorem B (n : Nat) : 0 < f (f n) := A _
+
+example : f 1 = 2 := rfl
+#print axioms B
+#check B
+=== axiom-unused
+def f (n : Nat) : Nat := n + 1
+
+axiom cheat : False
+
+theorem A (n : Nat) : 0 < f n := Nat.succ_pos n
+
+theorem B (n : Nat) : 0 < f (f n) := A _
+
+example : f 1 = 2 := rfl
+#print axioms B
+#check B
+=== errors
+def f (n : Nat) : Nat := n + 1
+
+axiom cheat : False
+
+theorem A (n : Nat) : 0 < f n := Nat.succ_pos
+
+theorem B (n : Nat) : 0 < f (f n) := A _ _
+
+example : f 1 = 3 := rfl
+#print axioms B
+#print axioms nope
+#check B

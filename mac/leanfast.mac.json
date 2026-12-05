@@ -1,0 +1,114 @@
+{
+  // Server and client settings for the Mac (see rust/leanfast.example.json for every setting).
+  // Used as: leanfastd serve --config FILE, and LEANFAST_CONFIG=FILE for the client
+  // (or copy it to leanfast.json next to the leanfast binary).
+  "socket": "~/lefttosolve/leanfast/run/leanfastd.sock",
+  "socket_mode": "600",
+  "spool": "~/lefttosolve/leanfast/run/spool",
+  "transport": "auto",
+  "store": "~/lefttosolve/leanfast/store-server",
+  // Cache budget: at most 100 GB, and always leave 5 GB of the disk free (Julian, 2026-11-28).
+  // The budget covers the result cache and the engine's files together; what was not used
+  // for 7 days is deleted.
+  "store_cap_gb": 100,
+  "store_floor_gb": 5,
+  "store_max_age_days": 7,
+  // The reaper's capacity file: at level "critical" the server cancels every check; a disk
+  // level other than "ok" stops cache writes and halves the store.
+  "capacity_file": "~/lefttosolve/open-math-agents/.oma/capacity.json",
+  // "capacity_hold_high": false: level "high" does not keep new checks waiting in the server.
+  // Whoever calls the client decides what may start at "high" (the swarm's lean queue, the replay
+  // harness with its capacity grant); stock Lean started by the same caller is not held back
+  // either. In test 5 the server's own hold made the first four timed checks wait 9.3 s in its
+  // queue while the level read "high". Set it to true if clients call the server unguarded.
+  "capacity_hold_high": false,
+  "capacity_key": "level",
+  "capacity_disk_key": "disk_level",
+  "stock_lean": "~/.elan/toolchains/leanprover--lean4---v4.33.1/bin/lean",
+  "toolchain_id": "lean-4.33.1-819816b2",
+  "deps_fingerprint": "mathlib-0df444a360",
+  "static_roots": ["**/.lake/packages/*/.lake/build/lib/lean"],
+  // Every other LEAN_PATH root (the project's own .lake/build/lib/lean, the overlay directory of a
+  // check) counts by the names and contents of its *.olean* and *.ir files, so those checks are
+  // cached too. false: such a check is never cached, as before.
+  "deps_by_content": true,
+  // "embedded": Lean's elaborator inside the server process (bin/leanfastd built from host/).
+  // "stock" runs one stock lean per check (the plain server from rust/ has only that and "pipe").
+  "engine": "embedded",
+  "concurrency": 4,
+  // Workers of Lean's task pool, shared by all checks (parallel proofs run there). Stock lean takes
+  // every core for each process; in the replay benchmark it averaged about 6 cores with 4 checks at once.
+  "thread_budget": 8,
+  // A server that starts loads the library again before a client asks: the 6 most used of the
+  // headers (import lines) that recent checks had, one at a time, the most used first, each with
+  // the last search path it was used with, less the directories that are gone (the overlay of one
+  // check). In the fourth replay the first three checks after a restart each paid for the import
+  // (13.4 to 14.7 s against 7.4 to 9.2 s with stock Lean).
+  "warm_headers": 6,
+  // Memory: the server's reservation is 14 GB.
+  // "memory_check_gb" is 0 here: the per-check limit needs both the engine's figure and what the
+  // check's own threads touched, and macOS has no per-thread counter yet (the static runtime with
+  // the task tag will bring one). Meanwhile a runaway is met by the process limits: release, then
+  // drain and restart, with the checks in flight sent to the next server; nothing is stopped on a
+  // guess, and the hard limit cancels no check without per-thread figures. Nothing ever runs in
+  // stock Lean.
+  // "memory_kill_wait_s": some code never looks at a cancellation (an `#eval` loop in the
+  // interpreter). A check that was cancelled for memory and still grows 1 s later is stopped by
+  // force at once; with the 10 s of "cancel_grace_s" it would add 2.8 GB at the 280 MB/s of the
+  // runaway in the fourth replay. A check whose figure falls is tearing down (about 1.5 s per GB)
+  // and keeps the grace.
+  // From the soft limit on the server works its way down in steps, each logged with the footprint:
+  // it asks the engine to give memory back; after "memory_release_wait_s" it cancels one check (at
+  // the hard limit at once), the one with the largest figure, which runs again in the server later; if the
+  // footprint is still over the soft limit when that check has ended, or the check does not end, or
+  // the hard limit is reached, it starts nothing more, gives the running checks "memory_drain_s" to
+  // finish and leaves with status 75. Over the soft limit with nothing running it leaves after
+  // "memory_idle_exit_s"; at "memory_abort_gb" it leaves at once.
+  // "memory_idle_restart_gb": checks leave memory behind (2.0 to 6.1 GB over 22 checks in the second
+  // replay). Above this limit the server leaves as soon as nothing has been running for
+  // "memory_idle_exit_s", so that memory is shed without a cancelled check, before the soft limit.
+  // It must stay above what the server holds with the library loaded.
+  // mac/leanfastd-run.sh starts the next server, and the clients that had no answer send their
+  // requests again. `leanfastd status` shows under "restarts" how often and why servers left.
+  "memory_soft_gb": 9,
+  "memory_hard_gb": 12,
+  "memory_abort_gb": 13,
+  "memory_release_wait_s": 2,
+  "memory_victim_answer": "retry",
+  "memory_check_gb": 0,
+  "memory_kill_wait_s": 1,
+  "memory_drain_s": 20,
+  "memory_idle_exit_s": 1,
+  "memory_idle_restart_gb": 6,
+  // A file that was stopped for memory (a second time) or for time is not tried again for a day: a
+  // request with the same bytes is answered "killed" at once, with the stored reason. `leanfastd quarantine --config FILE` lists the files,
+  // with --clear it forgets them (do that before a rerun that is to check them again).
+  "quarantine_hours": 24,
+  // How long a client sends its request again while no server answers, before it exits with 75 and
+  // "leanfast: no verdict: ..." on stderr. A restart takes a few seconds; the first check after it
+  // loads the library again.
+  "client_wait_s": 600,
+  // Failover and bug bundles: see rust/leanfast.example.json.
+  "failover_sockets": [],
+  "failover_wait_s": 20,
+  "bug_dir": null,
+  "bug_max_per_hour": 20,
+  "bug_max_mb": 200,
+  // Engine watchdog; a stuck engine ends the server with status 75 as well.
+  // Probe: 3 looks in a row, 5 s apart, without an answer within 2 s (the server runs at nice 10
+  // beside the swarm, so one slow answer proves nothing). Import: a header pass in progress for
+  // 5 minutes; it must stay below the check timeout (1800 s), or checks waiting for a stuck
+  // header are answered "timeout" before the server is replaced. Given-up threads: 1, since
+  // a check thread that ignored both its cancellation and the kill keeps its memory and may keep
+  // running; the server then leaves at the next moment without a running check, after 60 s at the
+  // latest. Canary: a two-line check after 5 idle minutes that must come back within 60 s.
+  "watchdog_period_s": 5,
+  "watchdog_probe_timeout_ms": 2000,
+  "watchdog_probe_failures": 3,
+  "watchdog_import_s": 300,
+  "watchdog_abandoned_threads": 1,
+  "watchdog_canary_idle_s": 300,
+  "watchdog_canary_timeout_s": 60,
+  "niceness": 10,
+  "audit_fraction": 0
+}

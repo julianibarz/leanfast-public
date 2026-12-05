@@ -1,0 +1,14 @@
+#!/bin/bash
+# The server and its commands (libexec/leanfastd), with this machine's toolchain library and, unless
+# --config or LEANFAST_CONFIG says otherwise, this machine's configuration of this release:
+# ${LEANFAST_LOCAL:-~/.config/leanfast}/VERSION/ (written by install.sh).
+REL="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+LOCAL=${LEANFAST_LOCAL:-$HOME/.config/leanfast}/$(cat "$REL/VERSION")
+if [ -z "${LF_TOOLCHAIN:-}" ]; then
+  [ -e "$LOCAL/toolchain" ] || { echo "leanfastd: no toolchain for this release on this machine: run $REL/install.sh" >&2; exit 1; }
+  LF_TOOLCHAIN=$LOCAL/toolchain
+fi
+export LF_TOOLCHAIN
+export LD_LIBRARY_PATH="$LF_TOOLCHAIN/lib/lean${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+[ -n "${LEANFAST_CONFIG:-}" ] || [ ! -f "$LOCAL/leanfast.json" ] || export LEANFAST_CONFIG="$LOCAL/leanfast.json"
+exec "$REL/libexec/leanfastd" "$@"

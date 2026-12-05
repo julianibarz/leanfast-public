@@ -1,0 +1,42 @@
+=== first file=de_a.lean decideHits=0 decideMisses=1
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+set_option maxRecDepth 100000 in
+theorem d1 : work 800 = 319600 := by decide
+=== same-lemma-other-file file=de_b.lean decideHits=1 decideMisses=0
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+set_option maxRecDepth 100000 in
+theorem d2 : work 800 = 319600 := by decide
+=== false-prop file=de_c.lean decideHits=0 code=1
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+set_option maxRecDepth 100000 in
+theorem d3 : work 800 = 319601 := by decide
+=== in-file-irreducible file=de_d.lean decideHits=0 code=1
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+attribute [irreducible] work
+set_option maxRecDepth 100000 in
+theorem d4 : work 800 = 319600 := by decide
+=== imported-made-irreducible file=de_e.lean decideHits=0
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+attribute [local irreducible] List.range
+set_option maxRecDepth 100000 in
+theorem d5 : work 800 = 319600 := by decide
+=== low-limit file=de_f.lean decideHits=0 code=1
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+set_option maxRecDepth 100000 in
+set_option maxHeartbeats 20 in
+theorem d6 : work 800 = 319600 := by decide
+=== high-limit file=de_g.lean decideHits=1
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+set_option maxRecDepth 100000 in
+set_option maxHeartbeats 100000 in
+theorem d7 : work 800 = 319600 := by decide
+=== kernel-flag file=de_h.lean decideHits=0
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+set_option maxRecDepth 100000 in
+theorem d8 : work 800 = 319600 := by decide +kernel
+=== spec-shape-first file=de_i.lean decideHits=0 decideMisses=1 declHits=1 declMisses=1
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+theorem d9 : work 60 = 1770 := by decide
+=== spec-shape-other-file file=de_j.lean decideHits=1 decideMisses=0 declHits=2 declMisses=0
+def work (n : Nat) : Nat := (List.range n).foldl (· + ·) 0
+theorem d10 : work 60 = 1770 := by decide

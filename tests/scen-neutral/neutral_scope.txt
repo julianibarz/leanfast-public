@@ -1,0 +1,27 @@
+=== v1
+set_option maxRecDepth 600
+open Nat
+theorem s1 (n : Nat) : succ n = n + 1 := rfl
+#check 1
+theorem s2 (a b : Nat) : a + b = b + a := by omega
+theorem s3 : (3 : Nat) ∣ 6 := by decide
+=== set-option-changed neutralReplays=0
+set_option maxRecDepth 700
+open Nat
+theorem s1 (n : Nat) : succ n = n + 1 := rfl
+#check 1
+theorem s2 (a b : Nat) : a + b = b + a := by omega
+theorem s3 : (3 : Nat) ∣ 6 := by decide
+=== open-changed neutralReplays=0
+set_option maxRecDepth 700
+open Nat List
+theorem s1 (n : Nat) : succ n = n + 1 := rfl
+#check 1
+theorem s2 (a b : Nat) : a + b = b + a := by omega
+theorem s3 : (3 : Nat) ∣ 6 := by decide
+=== check-removed-too
+set_option maxRecDepth 700
+open Nat List
+theorem s1 (n : Nat) : succ n = n + 1 := rfl
+theorem s2 (a b : Nat) : a + b = b + a := by omega
+theorem s3 : (3 : Nat) ∣ 6 := by decide

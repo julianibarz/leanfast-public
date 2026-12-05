@@ -1,0 +1,15 @@
+#!/bin/bash
+# Starts the server of this release and keeps it running (libexec/leanfastd-run.sh: restarts after a
+# crash or when the server asks for a fresh process). Log: STATE/log/leanfastd.log.
+#
+#   nohup bin/leanfastd-run [CONFIG] >/dev/null 2>&1 &
+#
+# CONFIG and STATE: this machine's, from ${LEANFAST_LOCAL:-~/.config/leanfast}/VERSION/ (install.sh).
+REL="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+LOCAL=${LEANFAST_LOCAL:-$HOME/.config/leanfast}/$(cat "$REL/VERSION")
+[ -f "$LOCAL/env" ] || { echo "no $LOCAL/env: run $REL/install.sh first" >&2; exit 1; }
+# the release's engine switches first (etc/release.env), then this machine's, which can set them to 0
+[ ! -f "$REL/etc/release.env" ] || . "$REL/etc/release.env"
+. "$LOCAL/env"
+export LF_ROOT="$LF_STATE" LF_SERVER="$REL/bin/leanfastd"
+exec bash "$REL/libexec/leanfastd-run.sh" "${1:-$LOCAL/leanfast.json}"

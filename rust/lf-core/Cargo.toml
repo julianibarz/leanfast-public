@@ -1,0 +1,10 @@
+[package]
+name = "lf-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "leanfast shared types: engine trait, wire protocol, result cache, verdict log, configuration"
+
+[dependencies]
+blake3.workspace = true
+libc.workspace = true

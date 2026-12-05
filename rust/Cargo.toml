@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["lf-core", "leanfastd", "leanfast"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+# BLAKE3 hash for cache identity and entry checksums. "pure": Rust only, no C or assembly to build.
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+# System calls std does not expose: statvfs, poll, kill, sigaction, proc_pid_rusage.
+libc = "0.2"
+lf-core = { path = "lf-core" }
+leanfastd = { path = "leanfastd" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+# Symbols stay (profilers, backtraces by function name); the client stays small.
+strip = "debuginfo"
+# unwind is required: the server turns an engine panic into one rerun, then an internal error (70)
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
