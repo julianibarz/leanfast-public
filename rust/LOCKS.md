@@ -179,6 +179,16 @@ Off by default: then `leanfastd::prof` installs nothing and starts nothing. With
   with `yield_now` until the handlers that had entered the old one have left (microseconds; it stops
   waiting after 200 ms), writes that ring to DIR and empties it. A second dump at the same time is refused.
 
+## The engine's module-compile export state
+
+Module export (`writeModule`, docs/lake-build.md) uses no lock. `lf_ix_export_begin/end`
+(lean/discrhook.c) owns the imported symbol-frequency map and local frequency cache on the calling
+thread. The runtime ref wrappers redirect this thread's accesses to the two frequency refs into
+that scope; they never take the global refs' values out. Other threads continue using their installed
+indexes. A normal return or exception releases the scope in `finally`; a thread stopped by force
+can retain its scope, but holds no export lock and cannot block another compile. The stopped thread
+must remain parked, as required by the host's existing force-stop protocol.
+
 ## Locks inside things we call (not ours, listed for completeness)
 
 | Lock | Taken by | Held for | Can a check thread hold it? |

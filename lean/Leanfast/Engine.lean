@@ -9,6 +9,7 @@ does for the command line, but with three kinds of reuse:
 * the messages of every command are stored under a hash of (chain before, counters, full command text).
 -/
 import Lean
+import Std.Sync.Mutex
 import Leanfast.Image
 import Leanfast.Native
 import Leanfast.DeclCache
@@ -48,6 +49,62 @@ private to the main module that asked first, so every check gets a table of its 
 /-- A constant that is private to a module of Lean. Elaboration fails if Lean no longer has it. -/
 elab "private_const% " mod:ident decl:ident : term =>
   Meta.mkConstWithFreshMVarLevels (mkPrivateNameCore mod.getId decl.getId)
+
+private def kernelExts : Kernel.Environment → Array EnvExtensionState :=
+  private_const% Lean.Environment Lean.Kernel.Environment.extensions
+
+/-- `exts` with the initial states `tail` of registry slots `n, n+1, ...` appended past its end (no-op unless its
+size is in `[n, n + tail.size)`). -/
+private def padExtArray (n : Nat) (tail : Array EnvExtensionState) (exts : Array EnvExtensionState) :
+    Array EnvExtensionState :=
+  if n ≤ exts.size && exts.size < n + tail.size then exts ++ tail.extract (exts.size - n) tail.size else exts
+
+/-- `k` keeping its own extension states, padded. Lean's own `ensureExtensionsArraySize` (for `import`) sets the
+checked environment's states to the base's, right only when they are equal: after elaboration they are not, and
+the module's entries would be lost from what `writeModule` exports. -/
+private def padKernelEnv (n : Nat) (tail : Array EnvExtensionState) (k : Kernel.Environment) : Kernel.Environment :=
+  let mk := (private_const% Lean.Environment Lean.Kernel.Environment.mk : ConstMap → Bool → Kernel.Diagnostics →
+    Std.HashMap Name ModuleIdx → Array EnvExtensionState → Array EnvExtensionState → EnvironmentHeader →
+    Kernel.Environment)
+  let irBase := (private_const% Lean.Environment Lean.Kernel.Environment.irBaseExts :
+    Kernel.Environment → Array EnvExtensionState) k
+  mk k.constants k.quotInit k.diagnostics k.const2ModIdx (padExtArray n tail (kernelExts k)) (padExtArray n tail irBase)
+    k.header
+
+/-- Pads `env`'s extension states to the process's extension registry (no-op when the sizes match). A warm
+header's environment is sized to the registry at its import; a later import in this process can register more
+extensions (`initialize`), and code that walks the whole registry (`writeModule`'s `computeExtEntries`) would
+then read past the end ("invalid environment extension has been accessed"). Padded states are `mkInitial`;
+the checked and both base states (private, public) each keep their own entries. -/
+def padExtensions (env : Environment) : IO Environment := do
+  let n := (kernelExts env.toKernelEnv).size
+  let tail ← (private_const% Lean.Environment Lean.EnvExtension.ensureExtensionsArraySize.loop :
+    Nat → Array EnvExtensionState → IO (Array EnvExtensionState)) n #[]
+  if tail.isEmpty then return env
+  -- As `import` does for extensions registered while importing: the new persistent extensions get one (empty)
+  -- `importedEntries` slot per module of the header, filled from the modules' entries (none: a header module
+  -- with entries for an extension would have registered it when the header was imported).
+  let pExts ← persistentEnvExtensionsRef.get
+  let start := (pExts.findIdx? (·.toEnvExtension.idx ≥ n)).getD pExts.size
+  let full ← (private_const% Lean.Environment Lean.setImportedEntries :
+    Array EnvExtensionState → Array ModuleData → Nat → IO (Array EnvExtensionState))
+    (kernelExts env.toKernelEnv ++ tail) env.header.moduleData start
+  let tail := full.extract n full.size
+  let pad := padKernelEnv n tail
+  let base := (private_const% Lean.Environment Lean.Environment.base) env
+  let base := (private_const% Lean.Environment Lean.VisibilityMap.mk)
+    (pad ((private_const% Lean.Environment Lean.VisibilityMap.private) base))
+    (pad ((private_const% Lean.Environment Lean.VisibilityMap.public) base))
+  return (private_const% Lean.Environment Lean.Environment.mk)
+    base
+    (padExtArray n tail ((private_const% Lean.Environment Lean.Environment.serverBaseExts) env))
+    (env.checked.map (sync := true) pad)
+    ((private_const% Lean.Environment Lean.Environment.asyncConstsMap) env)
+    ((private_const% Lean.Environment Lean.Environment.asyncCtx?) env)
+    ((private_const% Lean.Environment Lean.Environment.importRealizationCtx?) env)
+    ((private_const% Lean.Environment Lean.Environment.localRealizationCtxMap) env)
+    ((private_const% Lean.Environment Lean.Environment.allRealizations) env)
+    env.isExporting
 
 /-- Yields a function that gives an environment the same new, empty table for the realizations of imported
 constants. `env` is the environment of the check right after its header (main module set). -/
@@ -1019,6 +1076,9 @@ def memoryNow : BaseIO Nat := do
 
 structure HeaderEntry where
   state  : Command.State
+  /-- The imported environment before the engine's wrappers (`DeclCache`, `TacticMemo`, `decide`): what a
+  module compile starts from (`Engine.compileFrom`). -/
+  raw    : Environment
   chain0 : Hash
   /-- `Image.Stats.identity` of the import: the key of this entry. -/
   ident  : String
@@ -1317,6 +1377,9 @@ structure CheckOut where
   decline? : Option String := none
   /-- An isolated check that could not give stock's answer: a failure of the engine, with the reason. -/
   internal? : Option String := none
+  /-- A module compile's answer (`Engine.compileFrom`): the output and the files `lean` writes, in place of
+  `out`. -/
+  bin? : Option ByteArray := none
 
 /-- The kernel's verdict on the proof `decide` would give: a theorem with these parts was accepted. -/
 structure SpecOutcome where
@@ -1531,6 +1594,8 @@ structure Reporter where
   stopped   : Bool := false
   /-- The file called `IO.Process.exit` with this code: everything after is dropped. -/
   exit?     : Option UInt32 := none
+  /-- `lean --json`: one JSON object per message and line. -/
+  json      : Bool := false
 
 def Reporter.code (r : Reporter) : UInt32 :=
   r.exit?.getD (if r.numErrors > 0 then 1 else 0)
@@ -1548,7 +1613,9 @@ def Reporter.add (r : Reporter) (msg : SerialMessage) : Reporter := Id.run do
       data := s!"maximum number of errors ({maxE}; from option `maxErrors`) reached, exiting"
       severity := .error }
     else msg
-  let out := if msg.isSilent then r.out else r.out ++ msg.toString includeEndPos
+  let out := if msg.isSilent then r.out
+    else if r.json then r.out ++ (toJson msg).compress ++ "\n"
+    else r.out ++ msg.toString includeEndPos
   return { r with out, numErrors, stopped := reached }
 
 private def nowMs : BaseIO Nat := return (← IO.monoMsNow)
@@ -2302,6 +2369,7 @@ private def Engine.pass (e : Engine) (ictx : Parser.InputContext) (contents : St
                           ms := (← nowMs) - cmdStart }
       unless cls matches .noEnv | .inspect do
         factSrc := factSrc.push (.stored (if shifted?.isSome then nkey else key))
+      idx.replayed stx
       st := s
       exact := nextExact
       owned := nextOwned
@@ -2822,14 +2890,184 @@ private opaque resetUserState (env : Environment) (opts : Options) (refs : Array
 /-- `userInitState` per header identity. -/
 initialize userStateByHeader : IO.Ref (Std.HashMap String Bool) ← IO.mkRef {}
 
+/-! ## Module compiles
+
+`lean FILE -o M.olean -i M.ilean -c M.c --setup M.setup.json --json`, what `lake build` runs for each module
+(`Lake.compileLeanModule`). After the header the file goes through Lean's own command loop from the
+imported environment, as `Lean.Elab.runFrontend` does, with none of the engine's reuse (no kept states, no
+declaration cache, no tactic memo, no `decide` beside the kernel): what is written is what `lean` writes.
+The files are written to a directory of the check's own and sent back in the answer (`compileEnvelope`);
+the client puts them where the command line says. -/
+
+/-- What a module compile writes, from the command line and its `--setup` file. -/
+structure CompileSpec where
+  olean  : Bool := false
+  ilean  : Bool := false
+  c      : Bool := false
+  json   : Bool := false
+  setup? : Option ModuleSetup := none
+  deriving Inhabited
+
+/-- The request's `leanfast.compile` value: `{"o":B,"i":B,"c":B,"json":B,"setup":SETUP|null}`. -/
+def CompileSpec.parse (s : String) : Except String CompileSpec := do
+  let j ← Json.parse s
+  let b (k : String) : Bool := (j.getObjValAs? Bool k).toOption.getD false
+  let setup? ← match j.getObjVal? "setup" with
+    | .ok .null | .error _ => pure none
+    | .ok v => some <$> fromJson? (α := ModuleSetup) v
+  return { olean := b "o", ilean := b "i", c := b "c", json := b "json", setup? }
+
+/-- The option that carries a `CompileSpec` from the client (`-Dleanfast.compile=JSON`). -/
+def compileOption : Name := `leanfast.compile
+
+/-- The answer of a module compile: `LFMOD1\n`, then sections of a u16 name length, the name, a u64 length
+and the bytes, little-endian. "stdout" first; the others are suffixes of the `-o`/`-i`/`-c` files
+(".olean", ".olean.server", ".olean.private", ".ir", ".ir.sig", ".ilean", ".c"). -/
+def compileEnvelope (sections : Array (String × ByteArray)) : ByteArray := Id.run do
+  let mut out := "LFMOD1\n".toUTF8
+  let le (n : Nat) (k : Nat) (b : ByteArray) : ByteArray := Id.run do
+    let mut b := b
+    for i in [0:k] do b := b.push (n >>> (8 * i)).toUInt8
+    return b
+  for (name, data) in sections do
+    let nb := name.toUTF8
+    out := le nb.size 2 out ++ nb
+    out := le data.size 8 out ++ data
+  return out
+
+/-- `writeModule`'s synchronous callbacks use this environment's frequency maps, owned by the calling
+thread (lean/discrhook.c). Export must not read the index set held by another check or charge its use. -/
+@[extern "lf_ix_export_begin"] private opaque beginCompileExport
+    (ext : @& PersistentEnvExtension (NameMap Nat) Empty (Array (Array (NameMap Nat))))
+    (env : @& Environment) (importedRef localRef : @& IO.Ref (Option (NameMap Nat))) : BaseIO UInt8
+
+@[extern "lf_ix_export_end"] private opaque endCompileExport : BaseIO Unit
+
+/-- The final command state of Lean's command loop (`Language.Lean.waitForFinalCmdState?`). -/
+private partial def finalCmdState (s : Language.Lean.CommandParsedSnapshot) : Command.State :=
+  match s.nextCmdSnap? with
+  | some next => finalCmdState next.get
+  | none => s.elabSnap.resultSnap.get.cmdState
+
+/-- `Lean.Elab.collectCommandLints` (private there). -/
+private partial def collectLints (t : Language.SnapshotTree) (cmdStx? : Option Syntax)
+    (acc : Array (Option Syntax × MessageLog)) : Array (Option Syntax × MessageLog) :=
+  let acc := acc.push (cmdStx?, t.element.diagnostics.msgLog)
+  t.children.foldl (init := acc) fun acc child => collectLints child.get (child.stx? <|> cmdStx?) acc
+
+/-- The header's info tree as `Language.Lean.process` makes it. -/
+private def headerInfoTree (env : Environment) (fileMap : FileMap) (stx : Syntax) : InfoTree :=
+  InfoTree.context (.commandCtx { env, fileMap, ngen := { namePrefix := `_import } }) <|
+    InfoTree.node (Info.ofCommandInfo { elaborator := `header, stx })
+      (stx[2].getArgs.toList.map (fun i =>
+        InfoTree.node (Info.ofCommandInfo { elaborator := `import, stx := i }) #[].toPArray')).toPArray'
+
+/-- A module compile from the state right after the header (`st`: main module, package and options set,
+header messages in `hmsgs`): Lean's command loop, the messages as `lean` reports them, then, if no error was
+reported, the `.olean` parts, the `.ilean` and the C file as `Lean.Elab.runFrontend` and `Lean.shellMain`
+write them. -/
+def Engine.compileFromCore (e : Engine) (ictx : Parser.InputContext) (pstate0 : Parser.ModuleParserState)
+    (hstx : Syntax) (st : Command.State) (hmsgs : MessageLog) (rep0 : Reporter) (cancelTk : IO.CancelToken)
+    (spec : CompileSpec) (stats : Stats) (t0 : Nat) : IO CheckOut := do
+  let mainModule := st.env.mainModule
+  let fileMap := ictx.fileMap
+  let htree := headerInfoTree st.env fileMap hstx
+  let st := { st with messages := {}, infoState := { enabled := true, trees := #[htree].toPArray' } }
+  let mut rep := rep0
+  for m in hmsgs.unreported do rep := rep.add (← m.serialize)
+  IO.stdGenRef.set mkStdGen
+  let claimed ← IO.mkRef false
+  let addr := addrOf fileMap
+  isolatedOnce.modify (·.push (addr, claimed))
+  let (t, r?) ← try
+      let t ← Language.Lean.processCommands ictx pstate0 st
+      let root : Language.SnapshotTask Language.SnapshotTree :=
+        { stx? := none, cancelTk? := none, task := t.map (sync := true) Language.toSnapshotTree }
+      let stop ← IO.Promise.new (α := Unit)
+      cancelTk.onSet do
+        root.cancelRec
+        stop.resolve ()
+      let stopped : Task Unit := stop.result?.map (sync := true) fun _ => ()
+      let r? ← reportTree rep ⟨{ diagnostics := .empty }, #[root]⟩ stopped e.cancelWaitMs
+      if r?.any (·.stopped) then root.cancelRec
+      pure (t, r?)
+    finally
+      isolatedOnce.modify (·.filter (·.1 != addr))
+  let some r := r? | return { out := "", code := 130, stats }
+  if ← cancelTk.isSet then return { out := "", code := 130, stats }
+  let mut sections : Array (String × ByteArray) := #[]
+  -- `lean` writes nothing when an error was reported, and ends where the file called `IO.Process.exit`
+  if r.code == 0 && r.exit?.isNone then
+    let cmdState := finalCmdState t.get
+    -- padded again: extensions registered while this file was elaborated; empty padding is not exported
+    let env ← padExtensions cmdState.env
+    let finalOpts := cmdState.scopes[0]!.opts
+    let snaps : Language.SnapshotTree :=
+      ⟨{ diagnostics := ← Language.Snapshot.Diagnostics.ofMessageLog hmsgs, infoTree? := some htree },
+       #[{ stx? := none, cancelTk? := none, task := t.map (sync := true) Language.toSnapshotTree }]⟩
+    let dir ← IO.FS.createTempDir
+    try
+      if spec.olean then
+        let env ← Linter.recordLints fileMap env (collectLints snaps none #[])
+        let ext : PersistentEnvExtension (NameMap Nat) Empty (Array (Array (NameMap Nat))) :=
+          private_const% Lean.LibrarySuggestions.SymbolFrequency Lean.LibrarySuggestions.symbolFrequencyExt
+        let localRef : IO.Ref (Option (NameMap Nat)) :=
+          private_const% Lean.LibrarySuggestions.SymbolFrequency Lean.LibrarySuggestions.localSymbolFrequencyMapRef
+        let importedRef : IO.Ref (Option (NameMap Nat)) :=
+          private_const% Lean.LibrarySuggestions.SymbolFrequency Lean.LibrarySuggestions.symbolFrequencyMapRef
+        -- In the import turn: a concurrent check's import can register extensions (its initializers) between
+        -- a padding and `writeModule`'s walk of the registry ("invalid environment extension"); none runs meanwhile.
+        Image.exclusive do
+          let env ← padExtensions env
+          if (← beginCompileExport ext env importedRef localRef) == 0 then
+            throw <| IO.userError "module export requires the static Lean frequency hooks (LF_STATIC_LEAN=1)"
+          try writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) env (dir / "m.olean")
+          finally endCompileExport
+        for suffix in [".olean", ".olean.server", ".olean.private", ".ir.sig", ".ir"] do
+          let f := dir / s!"m{suffix}"
+          if ← f.pathExists then sections := sections.push (suffix, ← IO.FS.readBinFile f)
+      if spec.ilean then
+        let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
+        let references := Lean.Server.findModuleRefs fileMap trees (localVars := false)
+        let (moduleRefs, decls) ← references.toLspModuleRefs
+        let ilean : Lean.Server.Ilean :=
+          { module := mainModule, directImports := Server.collectImports ⟨hstx⟩, references := moduleRefs, decls }
+        sections := sections.push (".ilean", (Json.compress (toJson ilean)).toUTF8)
+      if spec.c then
+        let data ← Compiler.LCNF.emitC mainModule |>.toIO' { fileName := ictx.fileName, fileMap := default } { env }
+        sections := sections.push (".c", data.toUTF8)
+    finally
+      try IO.FS.removeDirAll dir catch _ => pure ()
+  let stats := { stats with totalMs := (← nowMs) - t0 }
+  let bin := compileEnvelope (#[("stdout", r.out.toUTF8)] ++ sections)
+  return { out := "", code := r.code, stats, bin? := some bin }
+
+/-- `compileFromCore` with the library indexes held alone for the whole compile when the text may use them
+(`Image.textUsesIndexes`, as `checkIsolatedCore` does for checks): `exact?`/`apply?`/`rw?` in a compiled module
+then build and read their own indexes as `lean` does, never a set another header installed. -/
+def Engine.compileFrom (e : Engine) (ictx : Parser.InputContext) (pstate0 : Parser.ModuleParserState)
+    (hstx : Syntax) (st : Command.State) (hmsgs : MessageLog) (rep0 : Reporter) (cancelTk : IO.CancelToken)
+    (spec : CompileSpec) (stats : Stats) (t0 : Nat) : IO CheckOut := do
+  unless ← Image.textUsesIndexes ictx.inputString do
+    return ← e.compileFromCore ictx pstate0 hstx st hmsgs rep0 cancelTk spec stats t0
+  let owner := unsafe ptrAddrUnsafe cancelTk
+  let stop ← IO.Promise.new (α := Unit)
+  cancelTk.onSet (stop.resolve ())
+  try
+    unless ← Image.holdIndexesAlone owner (stop.result?.map (sync := true) fun _ => ()) do
+      return { out := "", code := 130, stats }
+    e.compileFromCore ictx pstate0 hstx st hmsgs rep0 cancelTk spec { stats with indexSrc := "own" } t0
+  finally Image.forgetIndexUses owner
+
 /-- `Engine.check` for a check that must not depend on anything shared (see the section's comment). Gives
 stock's answer, the code 130 of a cancelled check, or `internal?`; never `decline?`. -/
 private def Engine.checkIsolatedCore (e : Engine) (fileName : String) (contents : String) (mainModule : Name)
-    (cancelTk : IO.CancelToken) (leanPath? : Option System.SearchPath) (opts0 : Options) : IO CheckOut := do
+    (cancelTk : IO.CancelToken) (leanPath? : Option System.SearchPath) (opts0 : Options)
+    (compile? : Option CompileSpec := none) : IO CheckOut := do
   let t0 ← nowMs
   let ictx := Parser.mkInputContext contents fileName
   let mut stats : Stats := { isolated := true }
-  let mut rep : Reporter := { opts := opts0 }
+  let mut rep : Reporter := { opts := opts0, json := compile?.any (·.json) }
   let (hstx, pstate0, hmsgs) ← Parser.parseHeader ictx
   for m in hmsgs.unreported do rep := rep.add (← m.serialize)
   if hmsgs.hasErrors then
@@ -2867,6 +3105,15 @@ private def Engine.checkIsolatedCore (e : Engine) (fileName : String) (contents 
     let env ← isolateRegistrations env
     let opts ← Lean.Language.Lean.reparseOptions opts0
     let st := { Command.mkState env msgLog opts with infoState := { enabled := true }, messages := {} }
+    if let some spec := compile? then
+      if spec.setup?.any (·.isModule) && !hstx'.isModule then
+        return { out := "", code := 0, stats, internal? := some "a --setup with isModule for a file that is not a module" }
+      let env := st.env.setModulePackage (spec.setup?.bind (·.package?))
+      let hmsgs := checkModuleNamePortability mainModule ictx (hstx.raw.getPos?.getD 0) {}
+      if hmsgs.hasErrors then
+        for m in hmsgs.unreported do rep := rep.add (← m.serialize)
+        return { out := rep.out, code := rep.code, stats }
+      return ← e.compileFrom ictx pstate0 hstx.raw { st with env } hmsgs rep cancelTk spec stats t0
     let owner := unsafe ptrAddrUnsafe cancelTk
     let alone ← Image.textUsesIndexes contents
     let mut tries := 0
@@ -2914,8 +3161,9 @@ private def Engine.checkIsolatedCore (e : Engine) (fileName : String) (contents 
 
 /-- An isolated check runs library code interpret only, import included (`Leanfast.Native`). -/
 def Engine.checkIsolated (e : Engine) (fileName : String) (contents : String) (mainModule : Name)
-    (cancelTk : IO.CancelToken) (leanPath? : Option System.SearchPath) (opts0 : Options) : IO CheckOut :=
-  Native.withInterpOnly (e.checkIsolatedCore fileName contents mainModule cancelTk leanPath? opts0)
+    (cancelTk : IO.CancelToken) (leanPath? : Option System.SearchPath) (opts0 : Options)
+    (compile? : Option CompileSpec := none) : IO CheckOut :=
+  Native.withInterpOnly (e.checkIsolatedCore fileName contents mainModule cancelTk leanPath? opts0 compile?)
 
 /-- What a check's attempt to load its header found (`Engine.check`): another check's load of it in
 progress, or its own load with its outcome. -/
@@ -2927,8 +3175,8 @@ private inductive HeaderClaim where
 it the process's own search path is used. -/
 def Engine.check (e : Engine) (fileName : String) (contents : String)
     (mainModule : Name := `_stdin) (cancelTk : IO.CancelToken)
-    (leanPath? : Option System.SearchPath := none) (isolated := false) (userOpts : Options := {}) :
-    IO CheckOut := do
+    (leanPath? : Option System.SearchPath := none) (isolated := false) (userOpts : Options := {})
+    (compile? : Option CompileSpec := none) : IO CheckOut := do
   -- `-D` options: on top of the engine's own, as stock's are on top of its defaults. A header loaded
   -- under them is a state of its own, and so are the results kept under its chain.
   let opts0 := Id.run do
@@ -2936,12 +3184,12 @@ def Engine.check (e : Engine) (fileName : String) (contents : String)
     for (n, v) in userOpts do o := o.insert n v
     return o
   let optsTag := if userOpts == {} then "" else s!"|-D{userOpts}"
-  if isolated then return ← e.checkIsolated fileName contents mainModule cancelTk leanPath? opts0
+  if isolated then return ← e.checkIsolated fileName contents mainModule cancelTk leanPath? opts0 compile?
   let t0 ← nowMs
   let leak0 ← e.leaked
   let ictx := Parser.mkInputContext contents fileName
   let mut stats : Stats := {}
-  let mut rep : Reporter := { opts := opts0 }
+  let mut rep : Reporter := { opts := opts0, json := compile?.any (·.json) }
   -- header
   let (hstx, pstate0, hmsgs) ← Parser.parseHeader ictx
   stats := { stats with headerParseMs := (← nowMs) - t0 }
@@ -3018,7 +3266,7 @@ def Engine.check (e : Engine) (fileName : String) (contents : String)
         let st := { st with infoState := { enabled := true } }
         stats := { stats with headerStateMs := (← nowMs) - ts }
         let entry : HeaderEntry := {
-          state := st, ident, chain0 := hashStr s!"leanfast3|{Lean.githash}|{gens}|{hkey}" }
+          state := st, raw := env, ident, chain0 := hashStr s!"leanfast3|{Lean.githash}|{gens}|{hkey}" }
         -- marked here, not inside the ref's `set`, where every reader of `headers` would spin
         let tm ← nowMs
         let entry ← if plain then Runtime.markMultiThreaded entry else pure entry
@@ -3083,8 +3331,36 @@ def Engine.check (e : Engine) (fileName : String) (contents : String)
       userStateByHeader.modify (·.insert entry.ident b)
       pure b
   if hasUserState then
-    let r ← e.checkIsolated fileName contents mainModule cancelTk leanPath? opts0
+    let r ← e.checkIsolated fileName contents mainModule cancelTk leanPath? opts0 compile?
     return { r with stats := { r.stats with processState := true, headerMs := stats.headerMs } }
+  if let some spec := compile? then
+    if spec.setup?.any (·.isModule) && !hstx'.isModule then
+      return { out := "", code := 0, stats, internal? := some "a --setup with isModule for a file that is not a module" }
+    -- the imported environment as `lean` has it: main module and package set, none of the engine's wrappers
+    let env := (entry.raw.setMainModule mainModule).setModulePackage (spec.setup?.bind (·.package?))
+    let env ← padExtensions env
+    let own ← ownImportRealizations env
+    let env := own env
+    Image.registerNamedTables env
+    let st := { entry.state with env, messages := {}, auxDeclNGen := .ofPrefix <| mkPrivateName env .anonymous }
+    let hmsgs := checkModuleNamePortability mainModule ictx (hstx.raw.getPos?.getD 0)
+      entry.state.messages
+    if hmsgs.hasErrors then
+      for m in hmsgs.unreported do rep := rep.add (← m.serialize)
+      return { out := rep.out, code := rep.code, stats }
+    let seq ← e.checks.modifyGet fun n => (n + 1, n + 1)
+    let meter : Meter := { tk := cancelTk, seq, base := ← IO.mkRef none, states := ← IO.mkRef 0, ident := entry.ident }
+    e.meters.modify (·.push meter)
+    let r ← try e.compileFrom ictx pstate0 hstx.raw st hmsgs rep cancelTk spec stats t0
+      finally
+        e.meters.modify (·.filter (·.seq != seq))
+        Image.forgetIndexUses (unsafe ptrAddrUnsafe cancelTk)
+    discard <| e.trimStates e.stateBudget
+    collectThread true
+    discard <| BaseIO.asTask (prio := .dedicated) sweepHeaps
+    if (← e.leaked) != leak0 then
+      return { r with decline? := some "the file wrote to the process's standard output" }
+    return r
   for m in entry.state.messages.unreported do rep := rep.add (← m.serialize)
   let mut st := entry.state
   let mut chain := entry.chain0
@@ -3092,6 +3368,7 @@ def Engine.check (e : Engine) (fileName : String) (contents : String)
     let env := st.env.setMainModule mainModule
     st := { st with env, auxDeclNGen := .ofPrefix <| mkPrivateName env .anonymous }
     chain := chain.mix s!"main:{mainModule}"
+  st := { st with env := ← padExtensions st.env }
   let own ← ownImportRealizations st.env
   st := { st with messages := {}, env := own st.env }
   Image.registerNamedTables st.env

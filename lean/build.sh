@@ -59,6 +59,8 @@ if [ "${LF_STATIC_LEAN:-}" = 1 ]; then
   "$T/bin/clang" -o "$B/lfengine-static.new" "$B/Leanfast/Native.o" "$B/Leanfast/nativehook.o" "$B/Leanfast/Image.o" "$B/Leanfast/DeclCache.o" "$B/Leanfast/TacticMemo.o" "$B/Leanfast/declhook.o" "$B/Leanfast/discrhook.o" "$B/Leanfast/stathook.o" "$B/Leanfast/Engine.o" "$B/Main.o" "$B/shim.o" \
     --sysroot "$T" -L "$T/lib" -L "$T/lib/glibc" -fuse-ld=lld -Wl,--export-dynamic -Wl,--wrap=lean_elab_add_decl \
     -Wl,--wrap=l_Lean_Meta_LazyDiscrTree_findMatches___redArg -Wl,--wrap=l_Lean_Meta_LazyDiscrTree_findMatchesExt___redArg \
+    -Wl,--wrap=l_Lean_LibrarySuggestions_symbolFrequency___redArg -Wl,--wrap=l_Lean_LibrarySuggestions_symbolFrequencyMap___redArg \
+    -Wl,--wrap=lean_st_ref_get -Wl,--wrap=lean_st_ref_set \
     -Wl,--whole-archive "${LF_LEANCPP_ARCHIVE:-$L/libleancpp.a}" "$L/libLean.a" "$L/libStd.a" "$L/libInit.a" "${LF_LEANRT_ARCHIVE:-$L/libleanrt.a}" -Wl,--no-whole-archive \
     "$T/lib/libuv.a" "$T/lib/libgmp.a" "$T/lib/libssl.a" "$T/lib/libcrypto.a" "$T/lib/libc++.a" "$T/lib/libc++abi.a" "$T/lib/libunwind.a" \
     -lc -lc_nonshared -Wl,--as-needed -l:ld.so -Wl,--no-as-needed -lpthread_nonshared -Wl,-Bdynamic -lm -ldl -lrt -pthread

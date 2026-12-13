@@ -208,6 +208,12 @@ fn static_lean_args(root: &Path, out: &Path, engine_members: &[String]) -> Vec<S
         // in libLean.a (LibrarySearch, Rewrites) reach the wrappers
         "-Wl,--wrap=l_Lean_Meta_LazyDiscrTree_findMatches___redArg".to_string(),
         "-Wl,--wrap=l_Lean_Meta_LazyDiscrTree_findMatchesExt___redArg".to_string(),
+        // the premise selectors' first uses charged (lean/discrhook.c): the callers in MePo and SineQuaNon
+        "-Wl,--wrap=l_Lean_LibrarySuggestions_symbolFrequency___redArg".to_string(),
+        "-Wl,--wrap=l_Lean_LibrarySuggestions_symbolFrequencyMap___redArg".to_string(),
+        // export-local frequency caches, including accesses from inlined stock getters
+        "-Wl,--wrap=lean_st_ref_get".to_string(),
+        "-Wl,--wrap=lean_st_ref_set".to_string(),
         "-Wl,--whole-archive".to_string(),
         cpp.display().to_string(),
         p(&lean, "libLean.a"),

@@ -1,0 +1,1024 @@
+#!/usr/bin/env bash
+# lts-check (leanfast): the verdict of open-math-agents' tools/check.sh for one Lean file, against formal-conjectures +
+# Mathlib 0df444a360 and lefttosolve2/open-math-agents main.
+#   sudo -n -u lts lts-check '<job json {job_id, path, oma_commit?, timeout_s?}>'  < file.lean
+# Prints ONE JSON line: verdict accepted | rejected | fault.
+# "accepted" means what check.sh's accept means (parity, see PARITY.md): main's shortest-proof / already-on-main rule
+# (batch_check.sh prepare, check-proof.yml), main's lint, the compile, check.sh's statement guard (main's trusted
+# tools/oma_guard.lean inserted after the imports, `#oma_guard ...` appended; its "OMA guard: ok") and its axiom audit (`#print axioms`, or main's tools/oma_audit.lean for value problems,
+# behind a secret marker line) all passed. "checks" lists the checks that ran, "failed_check" the one that decided a
+# rejection. "rejected" only for what check.sh also rejects AND is the file's own doing: the shortest-proof /
+# already-on-main rule, a lint refusal (check.sh's wording "lint: <errors joined by '; '>", lint_rejected: true), a
+# Lean error located in the file's body or in the appended guard/audit lines (no import/olean failure), a missing or
+# forbidden-axiom report. Anything else (server down, internal error, kill, memory, timeout, missing module, a lint
+# crash or timeout) is "fault".
+# Every verdict names env_commit: the open-math-agents main commit the check ran against (when known), and env_pinned:
+# true when everything main-dependent (shortest rule, lint, module builds, Lean's imports) was read from one immutable
+# snapshot <state>/snap/<commit> (see lts-fcsync, PINNING.md); false in the legacy in-place layout. When env_commit is
+# not the snapshot's own commit (an oma_commit whose tools/ data/ statements/ reductions/ trees are the snapshot's:
+# its snapshot would be the same bytes), snapshot_commit names the snapshot.
+# A limit reached is a fault with timed_out: true, timeout_s, timeout_phase (shortest | lint | build | lean), a reason.
+# timeout_s (the gateway's cap for this try) is a budget for the whole check: each phase gets what is left of it
+# (Lean: min(LTS_CHECK_TIMEOUT, left - 20 s), at least 30 s), so the answer comes before the gateway's own kill.
+# Timings (ms, every result, as far as the check got): total_ms, pin_ms, sync_ms (lts-fcsync runs for oma_commit or a
+# missing import), prep_ms (start to lint: pin, sweeps, oma_commit, shortest rule, lint staging), shortest_ms,
+# stage_ms (lint staging and its removal), lint_ms, build_ms, setup_ms (audited file, content lock), lean_ms,
+# cache_ms (leanfast's verdict log lookup), post_ms (after Lean to the answer); build_retry (1: the module build lost a
+# race with a shared read-only file and was retried, see the module build below).
+# The answer stays under the gateway's 4 MiB output limit: reason, lint_errors and axioms are capped, with a marker
+# (see fit).
+#
+# Layout: /srv/lts and its configuration (leanfast_rel, opts_engine, parity_checksh, lean_path_fcmain) and bin/ are
+# root's; lts only writes in its state dir: /srv/lts/state when it exists (snap/, the fcmain/omamain flip links,
+# audit.key, work/, fcwant/, locks), else /srv/lts itself (older layouts). A configuration file is trusted only when it
+# is a regular file owned by root and not writable by group or others (and, with the state dir, /srv/lts too): else fault.
+set -uo pipefail
+umask 077
+START=$(date +%s)
+# timings: ms since the start (EPOCHREALTIME: no fork)
+now_ms() { local t=${EPOCHREALTIME//[!0-9]/}; NOW=$(( 10#$t / 1000 )); }
+now_ms; T0=$NOW
+declare -A TM=()
+# tm NAME START_MS: TM[NAME] += now - START_MS
+tm() { now_ms; TM[$1]=$(( ${TM[$1]:-0} + NOW - $2 )); }
+tm_json() { local k o=''; now_ms; TM[total_ms]=$(( NOW - T0 ))
+  for k in "${!TM[@]}"; do o+="${o:+,}\"$k\":${TM[$k]}"; done; printf '{%s}' "$o"; }
+ST=/srv/lts; [ -d /srv/lts/state ] && ST=/srv/lts/state
+export LEANFAST_LOCAL=/var/lib/leanfast/config LEANFAST_SOCKET=/run/leanfast/leanfastd.sock
+ENV_COMMIT='' ENV_PINNED=false SNAPC=''
+# (every answer carries env_commit, env_pinned and, when it differs from env_commit, snapshot_commit; and the timings)
+envj() { jq -nc --arg ec "${ENV_COMMIT:-}" --arg sc "${SNAPC:-}" --argjson ep "$ENV_PINNED" --argjson tm "$(tm_json)" --argjson sh "${SHADOW:-false}" \
+  '(if $ec != "" then {env_commit: $ec} else {} end) + {env_pinned: $ep}
+   + (if $sc != "" and $sc != $ec then {snapshot_commit: $sc} else {} end) + $tm
+   + (if $sh then {shadow: true, parity: "shadow"} else {} end)'; }
+# Text of unbounded size (Lean's log, lint's errors, a reason naming them, the axioms) goes to jq through a pipe
+# (--rawfile/--slurpfile on a process substitution), never as an argument: Linux caps one argument at 128 KB
+# (MAX_ARG_STRLEN), and a longer one made jq fail to start ("checker printed no verdict"). lts-check itself runs
+# outside any sandbox (bwrap wraps only lake, lean, lint and prooflen), so /dev/fd is there. (A bash string holds
+# no NUL; invalid UTF-8 becomes U+FFFD in jq.)
+# The answer's size: the gateway takes at most 4 MiB of a checker's output, and a longer one loses its verdict. So
+# (fit, r5) reason, lint_errors and axioms are capped at 256 Ki characters each (cut with a marker saying how much was
+# left out), and should the whole answer still be over 3.5 MiB once encoded (escaped control characters take 6 bytes),
+# they are cut to 16 Ki characters and the log (at most 200 KiB of Lean's output) to 64 Ki. The verdict never changes.
+JQFIT='def cut($n): if type == "string" and length > $n then .[:$n] + " … [truncated: \(length - $n) more characters]" else . end;
+def cutl($n): if type != "array" then . else
+  ([foreach .[] as $e (0; . + ($e | tostring | length)) | select(. <= $n)] | length) as $k
+  | if $k < length then .[:$k] + ["… [truncated: \(length - $k) more]"] else . end end;
+def fit1($n): (if has("reason") then .reason |= cut($n) else . end)
+  | (if has("lint_errors") then .lint_errors |= cutl($n) else . end) | (if has("axioms") then .axioms |= cutl($n) else . end);
+def fit: fit1(262144) | if (tojson | utf8bytelength) > 3670016 then fit1(16384) | (if has("log") then .log |= cut(65536) else . end) else . end;
+'
+fault() { jq -nc --rawfile r <(printf %s "$1") --rawfile log <(printf %s "${2:-}") --argjson env "$(envj)" "$JQFIT"'{verdict: "fault", reason: $r}
+  + (if $log != "" then {log: $log} else {} end) + $env | fit'; exit 0; }
+# a limit reached: still "fault", flagged so the caller can tell it from other faults
+tfault() { jq -nc --rawfile r <(printf %s "$1") --argjson s "$2" --arg ph "$3" --rawfile log <(printf %s "${4:-}") --argjson env "$(envj)" \
+  "$JQFIT"'{verdict: "fault", reason: $r, timed_out: true, timeout_s: $s, timeout_phase: $ph}
+   + (if $log != "" then {log: $log} else {} end) + $env | fit'; exit 0; }
+# conf NAME DEFAULT: the content of root's configuration file /srv/lts/NAME (DEFAULT when there is none or it is empty:
+# an empty root-owned placeholder counts as absent), trusted only
+# when it is a regular file (no symlink) owned by root and writable by root alone; anything else is a fault (lts, whose
+# check this is, must never be able to choose the engine, the release, the reviewed check.sh or Lean's search path)
+conf() { local f=/srv/lts/$1 m
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then CONF=$2; return 0; fi
+  m=$(stat -c '%u %a %F' "$f" 2>/dev/null)
+  [[ $m =~ ^0\ [0-7]*[0145][0145]\ regular\ (empty\ )?file$ ]] ||
+    fault "server: /srv/lts/$1 is not a regular file owned and writable only by root ($m); not trusted"
+  CONF=$(cat "$f") || fault "server: cannot read /srv/lts/$1"
+  [[ $CONF =~ [^[:space:]] ]] || CONF=$2; }
+# with the state dir, /srv/lts itself is root's alone (else lts could replace a configuration file)
+if [[ $ST != /srv/lts ]]; then
+  m=$(stat -c '%u %a' /srv/lts 2>/dev/null)
+  [[ $m =~ ^0\ [0-7]*[0145][0145]$ ]] || fault "server: /srv/lts is not owned and writable only by root ($m)"
+fi
+# the leanfast release whose client talks to the running leanfastd; rollback = its path in /srv/lts/leanfast_rel
+conf leanfast_rel /opt/leanfast/0.2.0-rc9t-opts1; REL=$CONF
+# statements/reductions engine: leanfast (default) or stock; rollback = put "stock" in /srv/lts/opts_engine (root-owned)
+conf opts_engine leanfast; OPTS_ENGINE=${LTS_OPTS_ENGINE:-$CONF}
+conf lean_path_fcmain ''; LEAN_PATH_FCMAIN=$CONF
+# main's tools/check.sh versions this script was reviewed against (see the version pin below)
+conf parity_checksh ''; PARITY_SHAS=$CONF; [[ -n $PARITY_SHAS ]] && HAVE_PARITY=1 || HAVE_PARITY=0
+# the formal-conjectures commit the workspace's FC sources and builds are at (every snapshot inherits them from the
+# base; rebuilding FC is a manual step that sets this file too). check.sh faults unless its FC checkout is at main's
+# data/catalog.json meta.upstreamCommit; so do we (review r6, 3), after lint as check.sh does. Absent: fault.
+conf fc_rev ''; FC_REV=${CONF//[[:space:]]/}
+# extra environment for lts-check's sandboxed `lake build` (lake-serve: LAKE_OVERRIDE_LEAN, LEAN_SYSROOT, LEAN, ...):
+# /srv/lts/lake_env, root's like every configuration file, one NAME=VALUE per line; absent or empty = none
+conf lake_env ''; LAKE_ENV=()
+while IFS= read -r l; do [[ -z $l || $l == \#* ]] && continue
+  [[ $l =~ ^[A-Z_][A-Z0-9_]*=[^[:cntrl:]]*$ ]] || fault "server: /srv/lts/lake_env: not NAME=VALUE: ${l:0:80}"
+  LAKE_ENV+=("$l"); done <<< "$CONF"
+# The environment: main at ONE commit (env_commit), pinned for the whole check.
+# Snapshot layout ($ST/fcmain is a symlink, flipped by lts-fcsync): resolve it ONCE, hold the snapshot's use lock
+# shared until exit (lts-fcsync removes only snapshots nobody holds), and read everything from the resolved path:
+#   FCM  the Lake workspace (module sources, .lake builds, Lean's LEAN_PATH, cwd)   OM  main's tools/data/statements/
+#   reductions (lint, prooflen, oma_audit, check.sh)                                 BUILD_LOCK  its Lake lock
+# A snapshot is never changed but by adding build outputs of its own sources, so env_pinned is true.
+# Legacy layout ($ST/fcmain a directory, updated in place by lts-fcsync): env_commit is read once, but the files
+# can change under the check: env_pinned false.
+UL=''
+pin() {
+  local s p0 lp; now_ms; p0=$NOW
+  if [ -L "$ST/fcmain" ]; then
+    for _ in 1 2 3 4 5; do
+      # (the old hold is dropped: not pinned until the new one is checked)
+      [[ -n $UL ]] && { exec {UL}<&-; UL=''; ENV_PINNED=false; }
+      s=$(readlink -f "$ST/fcmain")
+      [[ $s =~ ^"$ST"/snap/[0-9a-f]{40}$ ]] || fault "server: $ST/fcmain does not name a snapshot"
+      if [ -e "$s/.lts/use.lock" ] && exec {UL}<"$s/.lts/use.lock"; then :; else UL=''; sleep 0.2; continue; fi
+      # held exclusively only for a moment, by lts-fcsync removing an unused snapshot
+      flock -s -w 30 "$UL" || fault "server: snapshot lock busy"
+      # removed meanwhile (ready goes first, under the exclusive lock): resolve again. The lock held must be the
+      # snapshot's own use.lock (the file opened is still the one at that path: same inode).
+      if [ -e "$s/.lts/ready" ] && [[ $(cat "$s/.oma-main" 2>/dev/null) == "${s##*/}" ]] &&
+         [[ $(stat -c %d:%i "$s/.lts/use.lock" 2>/dev/null) == "$(stat -L -c %d:%i "/proc/self/fd/$UL" 2>/dev/null)" ]]; then
+        # (lean_path_fcmain names the workspace as /srv/lts/fcmain/ or $ST/fcmain/)
+        lp=${LEAN_PATH_FCMAIN//"$ST"\/fcmain\//$s/}; lp=${lp//\/srv\/lts\/fcmain\//$s/}
+        # (an entry still on the flip link, e.g. without the slash, would let Lean read a later snapshot)
+        [[ ":$lp:" == *:"$ST"/fcmain[/:]* || ":$lp:" == *:/srv/lts/fcmain[/:]* ]] &&
+          fault "server: lean_path_fcmain names the flip link where the pin cannot replace it"
+        # (pinned only now: a fault above says env_pinned false)
+        FCM=$s OM=$s/.oma BUILD_LOCK=$s/.lts/build.lock SNAPC=${s##*/} ENV_COMMIT=${s##*/} LEAN_PATH=$lp ENV_PINNED=true
+        tm pin_ms "$p0"; return 0
+      fi
+      sleep 0.2
+    done
+    fault "server: could not pin a main snapshot"
+  fi
+  FCM=$ST/fcmain OM=$ST/omamain BUILD_LOCK=$ST/fcmain.lock ENV_PINNED=false LEAN_PATH=$LEAN_PATH_FCMAIN
+  ENV_COMMIT=$(cat "$FCM/.oma-main" 2>/dev/null); SNAPC=$ENV_COMMIT
+  tm pin_ms "$p0"
+}
+pin
+[[ $REL =~ ^/opt/leanfast/[A-Za-z0-9.-]+$ && -x $REL/bin/lean ]] || fault "server: bad leanfast release $REL"
+J="${1:?job json}"
+ID=$(jq -r .job_id <<< "$J"); P=$(jq -r '.path // ""' <<< "$J")
+[[ $ID =~ ^j_[0-9a-f]{24}$ ]] || fault "bad job id"
+# the try's budget; without timeout_s each phase keeps its own fixed limit
+BUDGET=$(jq -r '.timeout_s // "" | tostring' <<< "$J")
+[[ $BUDGET =~ ^[0-9]{1,6}$ ]] && (( BUDGET > 0 )) || BUDGET=""
+DEADLINE=$(( ${BUDGET:-0} > 0 ? START + ${BUDGET:-0} : 0 ))
+# limit LIMIT FLOOR: LIMIT, but no later than 20 s before the deadline, and at least FLOOR
+limit() {
+  local v=$1
+  if (( DEADLINE )); then local r=$(( DEADLINE - $(date +%s) - 20 )); (( r < v )) && v=$r; fi
+  (( v < $2 )) && v=$2
+  echo "$v"
+}
+REQ_COMMIT=$(jq -r '.oma_commit // ""' <<< "$J")
+# skip_checks (the gateway passes it only for a shadow key's batch): ["shortest"] leaves out the shortest-proof /
+# already-on-main rule. Every answer then says shadow: true and parity: "shadow": never an official verdict.
+SKIP_SHORTEST=$(jq -r '(.skip_checks // []) | if type == "array" then (index("shortest") != null) else false end' <<< "$J" 2>/dev/null)
+[[ $SKIP_SHORTEST == true ]] || SKIP_SHORTEST=false
+SHADOW=$SKIP_SHORTEST
+B=${P##*/}; [[ $B =~ ^[A-Za-z0-9_.\'-]+\.lean$ ]] || B=Main.lean
+W=$ST/work/$ID
+# Retention: a submitted file lives only in its job's work dir, removed when the job ends (exit trap; lts-kill for a
+# kill). A dir whose process is gone (a crash, a restart) is removed here, by the next job.
+for d in "$ST"/work/j_*; do
+  [ -d "$d" ] || continue; op=$(cat "$d/pid" 2>/dev/null)
+  if [[ $op =~ ^[0-9]+$ ]] && kill -0 "$op" 2>/dev/null; then continue; fi
+  [ -n "$(find "$d" -maxdepth 0 -mmin +1)" ] && rm -rf "$d"
+done
+# a want file (see the module build below) is live only while its job's lts-check runs; a cancelled or killed job's
+# file would otherwise hold back the prebuild (which yields to want files) until the 90 min sweep
+sweep_want() { local f id op
+  for f in "$ST"/fcwant/j_*; do
+    [ -e "$f" ] || continue; id=${f##*/}; [[ $id =~ ^j_[0-9a-f]{24}$ ]] || continue
+    op=$(cat "$ST/work/$id/pid" 2>/dev/null)
+    if [[ $op =~ ^[0-9]+$ ]] && kill -0 "$op" 2>/dev/null; then continue; fi
+    rm -f "$f"
+  done; }
+sweep_want
+rm -rf "$W"; mkdir -p "$W" || fault "server: cannot make the work dir"
+# the audit marker's key (see the audited file below): lts-only, hidden from every sandbox (an empty file over it)
+KEY=$ST/audit.key
+if [ ! -s "$KEY" ]; then
+  head -c 32 /dev/urandom > "$KEY.$$" && ln "$KEY.$$" "$KEY" 2>/dev/null; rm -f "$KEY.$$"
+  [ -s "$KEY" ] || fault "server: cannot make the audit key"
+fi
+HIDEKEY=(--ro-bind /dev/null "$KEY")
+# CD: this job's content-addressed copy (see below); LK: its shared lock. The last job using a CD removes it.
+CD='' LK=''
+# shellcheck disable=SC2329  # run by the EXIT trap
+cleanup() {
+  if [[ -n $LK ]]; then
+    flock -xn "$LK" && rm -rf "$CD" "$CD.lock"
+    exec {LK}>&-
+  fi
+  rm -rf "$W" "$ST/fcwant/$ID"
+}
+trap cleanup EXIT
+echo $$ > "$W/pid"   # lts-kill stops this process tree
+head -c 2097153 > "$W/$B"
+(( $(stat -c %s "$W/$B") <= 2097152 )) || fault "file larger than 2 MiB"
+
+# oma_commit: the caller compiled against this main commit (REQ); the check must run against a main commit that
+# contains it. Our snapshot's commit contains it (equal or a descendant): fine. Or REQ is on our (fetched) main and its
+# tools/ data/ statements/ reductions/ trees are those of our snapshot's commit: then REQ's snapshot would be ours byte
+# for byte (a snapshot is exactly those four trees of its commit on the fixed workspace base: lts-fcsync, lts-snap),
+# so the check runs against REQ itself: env_commit REQ, snapshot_commit ours (most commits on main only add proofs/,
+# which only the shortest rule reads, from env_commit's own tree). Else sync once (lts-fcsync, bounded wait for its
+# lock, told the commit we need) and look again. Read-only in the bare repo lts-fcsync fetches into, and never a lazy
+# fetch here (the repo is blob-less; a commit we lack is the sync's to fetch).
+OMA_GIT=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C /srv/lts/oma.git)
+OMA_NL=(env GIT_NO_LAZY_FETCH=1 "${OMA_GIT[@]}")
+same_trees() { local a b
+  a=$("${OMA_NL[@]}" ls-tree "$1" -- tools data statements reductions 2>/dev/null) &&
+  b=$("${OMA_NL[@]}" ls-tree "$2" -- tools data statements reductions 2>/dev/null) && [[ $a == "$b" ]]; }
+resolve_req() { local full
+  full=$("${OMA_NL[@]}" rev-parse -q --verify "$REQ_COMMIT^{commit}" 2>/dev/null) || return 1
+  [[ $full =~ ^[0-9a-f]{40}$ && $SNAPC =~ ^[0-9a-f]{40}$ ]] || return 1
+  "${OMA_NL[@]}" merge-base --is-ancestor "$full" "$SNAPC" 2>/dev/null && return 0
+  # (legacy layout: the files change in place, no snapshot to vouch for)
+  [[ $ENV_PINNED == true ]] || return 1
+  "${OMA_NL[@]}" merge-base --is-ancestor "$full" refs/heads/main 2>/dev/null && same_trees "$full" "$SNAPC" || return 1
+  ENV_COMMIT=$full; }
+# repin: pin again, and look oma_commit up again on what it pinned. pin always sets env_commit to the snapshot's own
+# commit; a check asked for a commit the snapshot serves (proofs/ only) must keep that commit (r5: the retry of a lost
+# race re-pinned to the same snapshot and reported the snapshot's commit, while lint and the shortest rule had read the
+# requested one). Whoever re-pins runs the shortest rule and lint again when env_commit changed (see PRE_COMMIT).
+repin() { pin
+  if [ -n "$REQ_COMMIT" ]; then resolve_req || fault "server: main checkout is behind oma_commit $REQ_COMMIT${1:-}"; fi
+  to_head; }
+# to_head (review r6, 4): the shortest rule reads env_commit's proofs/. A main commit that only adds proofs/ makes no
+# snapshot (lts-fcsync), so env_commit (the snapshot's, or an older oma_commit's) would miss proofs merged since, and a
+# proof already on main could pass. So when the newest main we have fetched (refs/heads/main) descends from env_commit
+# and has the snapshot's four trees, the check runs as that head (as resolve_req does for an oma_commit with the
+# snapshot's trees). A head whose trees differ (a snapshot is due) leaves env_commit as it is. Pinned layout only.
+to_head() { local h
+  [[ $ENV_PINNED == true && $SNAPC =~ ^[0-9a-f]{40}$ && $ENV_COMMIT =~ ^[0-9a-f]{40}$ ]] || return 0
+  h=$("${OMA_NL[@]}" rev-parse -q --verify "refs/heads/main^{commit}" 2>/dev/null) || return 0
+  [[ $h =~ ^[0-9a-f]{40}$ && $h != "$ENV_COMMIT" ]] || return 0
+  "${OMA_NL[@]}" merge-base --is-ancestor "$ENV_COMMIT" "$h" 2>/dev/null && same_trees "$h" "$SNAPC" || return 0
+  ENV_COMMIT=$h; }
+# sync_main [NEED]: lts-fcsync; then pin again (a newer main is a newer snapshot: this check has read nothing from the
+# old one yet, or reads it again). SYNC_RC: lts-fcsync's exit (75: its lock wait ran out).
+sync_main() { local s0; now_ms; s0=$NOW
+  LTS_FCSYNC_NEED=${1:-} LTS_FCSYNC_NEED_WAIT=$(limit 240 2) LTS_FCSYNC_LOCK_WAIT=$(limit 600 1) \
+    /srv/lts/bin/lts-fcsync >/dev/null 2>&1; SYNC_RC=$?
+  TM[sync_runs]=$(( ${TM[sync_runs]:-0} + 1 )); tm sync_ms "$s0"
+  repin "$( (( SYNC_RC == 75 )) && echo ' (sync busy)')"; }
+if [ -n "$REQ_COMMIT" ]; then
+  [[ $REQ_COMMIT =~ ^[0-9a-fA-F]{7,64}$ ]] || fault "bad oma_commit: $REQ_COMMIT"
+  REQ_COMMIT=${REQ_COMMIT,,}
+  resolve_req || sync_main "$REQ_COMMIT"
+fi
+to_head
+
+[[ $P =~ ^(proofs|reductions|statements)/[A-Za-z0-9_.\'-]+\.lean$ ]] || P=proofs/$B
+# the checks that ran, in order (reported as "checks")
+CHECKS=()
+# reject NAME REASON [EXTRA JSON]: a rejection decided before Lean ran
+reject() { local x=${3:-}; [ -n "$x" ] || x='{}'
+  pinned_still
+  jq -nc --rawfile r <(printf %s "$2") --arg fc "$1" --slurpfile x <(printf %s "$x") --argjson env "$(envj)" \
+  --argjson ch "$(printf '%s\n' "${CHECKS[@]}" | jq -R . | jq -sc 'map(select(. != ""))')" \
+  "$JQFIT"'{verdict: "rejected", reason: $r, failed_check: $fc, checks: $ch} + $x[0] + $env | fit'; exit 0; }
+# before a verdict: the pinned snapshot is still the one we started on (it cannot change while we hold its use lock;
+# should it have anyway, the verdict is a fault, never an accept or a rejection)
+# The shortest rule and lint read env_commit (PRE_COMMIT: the commit they last ran on); a verdict where env_commit is
+# another commit would name a commit some of the check never read: a fault.
+pinned_still() {
+  [[ -z $PRE_COMMIT || $PRE_COMMIT == "$ENV_COMMIT" ]] ||
+    fault "server: env_commit $ENV_COMMIT is not the commit the shortest rule and lint ran on ($PRE_COMMIT)"
+  [[ $ENV_PINNED == true ]] || return 0
+  [ -e "$FCM/.lts/ready" ] && [[ $(cat "$FCM/.oma-main" 2>/dev/null) == "$SNAPC" ]] && return 0
+  ENV_PINNED=false; fault "server: the pinned snapshot $SNAPC went away during the check"
+}
+
+# lint's link farms (see the lint staging below): FARM_PY take SRC DEST POOLS DIR TAG -> "pool|new KEY";
+# FARM_PY give SRC DEST POOLS DIR TAG KEY (DEST holds exactly SRC's names again)
+FARM_PY='
+import hashlib, os, shutil, sys, time
+op, src, dest, pools, d, tag = sys.argv[1:7]
+names = sorted(os.listdir(src))
+key = hashlib.sha256("\0".join(names).encode("utf-8", "surrogateescape")).hexdigest()[:32]
+pool = os.path.join(pools, "%s-%s" % (d, key))
+def same(p):
+    try:
+        return sorted(os.listdir(p)) == names
+    except OSError:
+        return False
+if op == "take":
+    try:
+        slots = os.listdir(pool)
+    except OSError:
+        slots = []
+    for s in slots:
+        try:
+            os.rename(os.path.join(pool, s), dest)
+        except OSError:
+            continue
+        if same(dest):
+            print("pool", key); sys.exit()
+        shutil.rmtree(dest, ignore_errors=True)
+    os.mkdir(dest)
+    for n in names:
+        os.symlink("../.s/" + n, os.path.join(dest, n))
+    print("new", key)
+elif op == "give":
+    # (the names changed meanwhile cannot happen in a snapshot; in the legacy layout the farm is simply dropped)
+    try:
+        if sys.argv[7] != key or not same(dest):
+            raise OSError("not the same names")
+        os.makedirs(pool, exist_ok=True)
+        if len(os.listdir(pool)) >= 12:
+            raise OSError("pool full")
+        os.rename(dest, os.path.join(pool, tag))
+        os.utime(pool)
+    except OSError:
+        shutil.rmtree(dest, ignore_errors=True)
+    # farms of names not used for 30 min go (renamed away first: a check takes a farm by rename, never half of one)
+    now = time.time()
+    for e in (os.listdir(pools) if os.path.isdir(pools) else []):
+        p = os.path.join(pools, e)
+        try:
+            if e.startswith(".trash.") or (e.startswith(d + "-") and p != pool and now - os.stat(p).st_mtime > 1800):
+                t = p if e.startswith(".trash.") else os.path.join(pools, ".trash.%s.%d" % (e, os.getpid()))
+                if t != p:
+                    os.rename(p, t)
+                shutil.rmtree(t, ignore_errors=True)
+        except OSError:
+            pass
+'
+# The checks that read main (shortest rule, lint): run once, and again should the check move to a newer main (an
+# imported module not on our main yet: lts-fcsync, then everything is read from the new snapshot).
+PRE_COMMIT=''
+prechecks() {
+CHECKS=() SHORTEST_X='{}' PRE_COMMIT=$ENV_COMMIT
+# Shortest-proof rule, first as in check-proof.yml ("Already on main?") and batch_check.sh prepare(): a file already on
+# main at env_commit is turned away, unless it is a proof at least 5% and 20 characters shorter than main's, as counted
+# by main's own tools/prooflen.py (comments and whitespace not counted). Presence is read from main's tree (ls-tree:
+# the bare repo is blob-less, and a failed blob read must never pass for "not on main"); main's version of the proof is
+# one blob, fetched lazily only when the proof is on main. Anything unreadable is a fault, never a rejection.
+now_ms; local t0=$NOW
+if [[ $SKIP_SHORTEST == true ]]; then CHECKS+=(shortest_skipped); ON=''
+else
+CHECKS+=(shortest)
+[[ $ENV_COMMIT =~ ^[0-9a-f]{40}$ ]] || fault "server: main's commit is unknown (shortest-proof rule)"
+ON=$("${OMA_NL[@]}" ls-tree "$ENV_COMMIT" -- "$P" 2>/dev/null) || fault "server: could not read main's tree (shortest-proof rule)"
+fi
+if [ -n "$ON" ]; then
+  if [[ $P == proofs/* ]]; then
+    tm shortest_ms "$t0"; now_ms; t0=$NOW
+    [ -f "$OM/tools/prooflen.py" ] || fault "server: main's tools/prooflen.py is not checked out"
+    local sto; sto=$(limit 60 5)
+    timeout -k 2 "$sto" "${OMA_GIT[@]}" cat-file blob "$ENV_COMMIT:$P" > "$W/old.lean" 2>/dev/null; src=$?
+    (( src == 124 || src == 137 )) && tfault "timeout: reading the proof on main over $sto s (shortest-proof rule)" "$sto" shortest
+    (( src == 0 )) || fault "server: could not read the proof on main (shortest-proof rule)"
+    PL=$( (ulimit -v 2097152; timeout -k 2 "$(limit 20 5)" bwrap --unshare-all --die-with-parent --new-session --ro-bind / / "${HIDEKEY[@]}" \
+          --tmpfs /tmp --dev /dev --proc /proc --chdir "$OM" env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+          python3 -I tools/prooflen.py "$W/old.lean" "$W/$B") 2>/dev/null)
+    read -r RES NEW OLD <<< "$PL"
+    [[ $RES =~ ^(not_)?shorter$ && $NEW =~ ^[0-9]+$ && $OLD =~ ^[0-9]+$ ]] || fault "server: tools/prooflen.py gave no result"
+    tm shortest_ms "$t0"; now_ms; t0=$NOW
+    if [[ $RES != shorter ]]; then
+      reject shortest "already proved: $P is on main. A new proof replaces it only if it is at least 5% and 20 characters shorter, comments and spaces not counted (yours: $NEW, current: $OLD); otherwise take another problem" \
+        "{\"prooflen\": {\"new\": $NEW, \"old\": $OLD}}"
+    fi
+    SHORTEST_X="{\"replaces_main\": true, \"prooflen\": {\"new\": $NEW, \"old\": $OLD}}"
+  else
+    tm shortest_ms "$t0"
+    reject shortest "already on main: $P (someone else's was merged first); take another problem"
+  fi
+fi
+tm shortest_ms "$t0"
+
+# main's lint first (tools/check.sh does the same before compiling); only lint-clean files reach leanfast
+[ -f "$OM/tools/lint.py" ] || fault "server: main's tools/lint.py is not checked out"
+CHECKS+=(lint)
+# The file's own dir must hold main's files beside it (lint looks up merged siblings there, e.g. the statement a proof
+# targets, the reduction whose step a reduction targets): a dir of links, one per file on main (statements/: ~40k,
+# making them took ~1 s a check), plus the file. Such a link farm is kept for the next check: links are relative
+# (NAME -> ../.s/NAME, .s a link to this check's $OM/<dir>), so a farm only depends on the dir's file names, and lives
+# in $ST/lintfarm/<dir>-<hash of the names>/ (at most 12 per names, each used by one check at a time: taken and
+# given back by rename, the file removed first; checked against the names when taken). Any trouble: built afresh.
+# (a plain `ln -s` of the dir into an existing dir would nest the link and hide main's files)
+now_ms; TM[prep_ms]=$(( NOW - T0 )); t0=$NOW
+rm -rf "$W/root"
+OWN=${P%%/*} FARM=''
+mkdir -p "$W/root" || fault "server: cannot stage lint"
+for d in tools data statements reductions; do
+  if [ "$d" != "$OWN" ]; then ln -s "$OM/$d" "$W/root/$d" || fault "server: cannot stage lint"
+  elif ln -s "$OM/$d" "$W/root/.s" && FARM=$(python3 -I -c "$FARM_PY" take "$OM/$d" "$W/root/$d" "$ST/lintfarm" "$d" "$ID") &&
+       [[ $FARM =~ ^(pool|new)\ [0-9a-f]{32}$ ]] && [ ! -e "$W/root/$P" ] && [ ! -L "$W/root/$P" ]; then TM[lint_farm_${FARM%% *}]=1
+  else
+    FARM=''; rm -rf "$W/root/$d" "$W/root/.s"; cp -as "$OM/$d" "$W/root/$d" || fault "server: cannot stage lint"
+  fi
+done
+# shellcheck disable=SC2015  # fault exits, so `|| fault` only runs when a step failed
+mkdir -p "$W/root/${P%/*}" && rm -f "$W/root/$P" && cp "$W/$B" "$W/root/$P" || fault "server: cannot stage lint"
+tm stage_ms "$t0"
+# sandboxed: no network, read-only /, private /tmp, 20 s, 2 GB address space (lint.py evaluates `**` expressions)
+LT=$(limit 20 5)
+ls=$(date +%s%N)
+LINT=$( (ulimit -v 2097152; timeout -k 2 "$LT" bwrap --unshare-all --die-with-parent --new-session --ro-bind / / "${HIDEKEY[@]}" --tmpfs /tmp \
+        --dev /dev --proc /proc --chdir "$W/root" env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+        python3 -I tools/lint.py "$P" data/catalog.json) 2> "$W/lint.err"); lrc=$?
+LINT_MS=$(( ($(date +%s%N) - ls) / 1000000 )); TM[lint_ms]=$LINT_MS
+# (the own dir can hold a link per file on main: statements/ has ~40k; removed now, so that its cost is measured)
+now_ms; t0=$NOW
+if [[ -n $FARM ]]; then rm -f "$W/root/$P" && python3 -I -c "$FARM_PY" give "$OM/$OWN" "$W/root/$OWN" "$ST/lintfarm" "$OWN" "$ID" "${FARM#* }"; fi
+rm -rf "$W/root"; tm stage_ms "$t0"
+# `timeout -k` reports 137 when the grace ran out too
+(( lrc == 137 && LINT_MS >= LT * 1000 )) && lrc=124
+(( lrc == 124 )) && tfault "timeout: lint over $LT s" "$LT" lint
+(( lrc == 137 )) && fault "lint: over its memory limit (exit $lrc)"
+printf '%s' "$LINT" | jq -e 'has("ok")' >/dev/null 2>&1 || fault "lint: crashed or printed no result (exit $lrc)" "$(tail -c 4000 "$W/lint.err")"
+# check.sh rejects on any non-zero lint exit: an ok:true result with a non-zero exit is no verdict (review r6, 4)
+[[ "$(jq -r .ok <<< "$LINT")" == true && $lrc != 0 ]] && fault "lint: ok result with exit $lrc" "$(tail -c 4000 "$W/lint.err")"
+# check.sh: lint's refusal (exit 1, {ok: false, errors}) is a rejection, "lint: " + the errors joined by "; "
+if [ "$(jq -r .ok <<< "$LINT")" != true ]; then
+  [[ $lrc == 1 && $(jq -r '.ok == false and (.errors | type == "array" and length > 0 and all(type == "string"))' <<< "$LINT") == true ]] ||
+    fault "lint: inconsistent result (exit $lrc, not ok without a list of errors)" "$(tail -c 4000 "$W/lint.err")"
+  reject lint "lint: $(jq -r '.errors | join("; ")' <<< "$LINT")" \
+    "$(jq -c --argjson ms "$LINT_MS" --argjson sx "$SHORTEST_X" '{lint_errors: .errors, lint_ms: $ms, lint_rejected: true}
+      + (if (.type | type) == "string" then {type: .type} else {} end) + $sx' <<< "$LINT")"
+fi
+LINT_COMMIT=$ENV_COMMIT   # kept for older callers; the same value as env_commit
+# check.sh (after lint): the formal-conjectures checkout must be at the catalog's meta.upstreamCommit, else a fault
+# ("formal-conjectures checkout is at X, expected Y"). A catalog that moved FC on main while our workspace stays on the
+# old FC would check proofs against old statements: never an accept (lts-fcsync logs such a catalog loudly).
+local want
+want=$(jq -r '.meta.upstreamCommit // empty' "$OM/data/catalog.json" 2>/dev/null)
+[[ $want =~ ^[0-9a-f]{40}$ ]] || fault "server: main's data/catalog.json names no formal-conjectures commit (meta.upstreamCommit)"
+[[ $FC_REV =~ ^[0-9a-f]{40}$ ]] || fault "server: /srv/lts/fc_rev does not name the workspace's formal-conjectures commit"
+[[ $FC_REV == "$want" ]] || fault "server: formal-conjectures at $FC_REV, catalog wants $want (main's data/catalog.json; the workspace needs a formal-conjectures rebuild)"
+}
+prechecks
+
+# the import header: modules outside Mathlib/the prebuilt FC libraries are built first in /srv/lts/fcmain (merged
+# OMAStatements/OMAReductions from main, refreshed by lts-fcsync; FormalConjectures problem files), in a sandbox.
+hdr=$(awk '/^[[:space:]]*(import|prelude|module)([[:space:]]|$)/ {n=NR} END {print n+0}' "$W/$B")
+# shellcheck disable=SC2020  # tr maps space and tab to newlines (sets, as meant)
+mapfile -t mods < <(head -n "$hdr" "$W/$B" | sed -nE 's/^[[:space:]]*import[[:space:]]+//p' | tr -d '\r' | tr ' \t' '\n\n' |
+  grep -E '^(OMAStatements|OMAReductions|FormalConjectures)\.' | sort -u)
+if (( ${#mods[@]} )); then
+  for m in "${mods[@]}"; do
+    [[ $m =~ ^[A-Za-z0-9_.«»\'-]+$ ]] || fault "unsupported import name: $m"; done
+  # (one sync at most; should main move, the shortest rule, lint and this look run again on the new main)
+  synced=0
+  have_mods() { local m was again=1
+    while (( again )); do again=0
+      for m in "${mods[@]}"; do
+        if [[ $m == OMA* && ! -f "$FCM/$(tr . / <<< "$m").lean" ]]; then
+          (( synced )) && fault "imported module $m is not on lefttosolve2/open-math-agents main"
+          was=$SNAPC; synced=1
+          # (on the new snapshot, oma_commit is looked up again: it is on main, so the newer main contains it)
+          sync_main
+          if [[ $SNAPC != "$was" ]]; then prechecks; again=1; break; fi
+          fault "imported module $m is not on lefttosolve2/open-math-agents main"
+        fi
+      done
+    done; }
+  have_mods
+  # Fast path: modules on main are add-only, so a module whose .olean and .trace exist (lake writes the trace last,
+  # after its dependencies) is built and current; then no lock and no `lake build` (a no-op build still takes ~5 s
+  # under the global lock, behind any other job's first-time chain build).
+  # (a name part in «» is stored without them: FormalConjectures.ErdosProblems.«1088» -> .../ErdosProblems/1088.olean)
+  built() { local m f; for m in "${mods[@]}"; do f=${m//«/}; f=$FCM/.lake/build/lib/lean/$(tr . / <<< "${f//»/}")
+              [[ -s $f.olean && -s $f.trace ]] || return 1; done; }
+  BUILD=skipped; bs=$(date +%s%N)
+  # Lake allows one build per workspace, so builds queue on one lock. To build many chains at once, each waiting job
+  # leaves its modules in $WANT; the lock holder builds the union in one parallel `lake build`. If the union fails,
+  # each job's own build (below, when its modules are still not built) gives that job its own error.
+  # The lock wait, the union build and our own build share what is left of the budget (1500 s, 900 s and 1200 s
+  # without one).
+  WANT=$ST/fcwant
+  # lake_in LIMIT LIST [ARG...]: `lake build ARG... <the module names in the file LIST>` in the pinned snapshot, in the
+  # sandbox. The names are read from the file inside the sandbox: no list of modules on our own command lines (r5).
+  lake_in() { umask 022; timeout -k 10 "$1" bwrap --unshare-all --die-with-parent --ro-bind / / "${HIDEKEY[@]}" --bind "$FCM/.lake" "$FCM/.lake" \
+      --tmpfs /tmp --dev /dev --proc /proc --chdir "$FCM" \
+      env -i PATH=/mnt/oma/elan/bin:/usr/bin:/bin ELAN_HOME=/mnt/oma/elan HOME=/home/lts ${LAKE_ENV[@]+"${LAKE_ENV[@]}"} \
+      bash -c 'mapfile -t m < "$1"; shift; exec lake build "$@" "${m[@]}"' _ "$2" "${@:3}"; }
+  printf '%s\n' "${mods[@]}" > "$W/mods" || fault "server: cannot write the work dir"
+  # The repair of a lost race (REPAIR=1, the retry below), in the pinned snapshot, under its build lock:
+  #   repair FCM < Lake's log: the modules named by a "permission denied" line (the path on the line, or on the "file:"
+  #     line Lake prints after it) under FCM's build tree; for each, removes (unlink: one name, the other snapshots
+  #     keep their files) all of its files when it is not fully built (no .olean or .trace, or an empty one), else only
+  #     its read-only setup.json and read-only .trace (Lake tried to rebuild it, so that trace is stale; Lake writes
+  #     both in place). Nothing else: a module another check has just rebuilt is fully built and writable, and stays.
+  #     Prints the modules (relative paths).
+  #   verify FCM < modules: each has a non-empty .olean and .trace, both writable (written by Lake here, not shared
+  #     read-only links) and the trace not older than the .olean; prints the others, exit 1.
+  REPAIR_PY='
+import os, re, sys
+op, fcm = sys.argv[1], sys.argv[2]
+lib, ir = fcm + "/.lake/build/lib/lean/", fcm + "/.lake/build/ir/"
+def st(p):
+    try:
+        return os.stat(p)
+    except OSError:
+        return None
+def files(rel):
+    out = []
+    for base in (lib, ir):
+        d, b = os.path.split(base + rel)
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        out += [os.path.join(d, n) for n in names if "." in n and n.split(".", 1)[0] == b]
+    return out
+def full(rel):
+    o, t = st(lib + rel + ".olean"), st(lib + rel + ".trace")
+    return bool(o and t and o.st_size > 0 and t.st_size > 0)
+def ro(p):
+    s = st(p)
+    return bool(s and not s.st_mode & 0o222)
+if op == "repair":
+    rels, lines = set(), sys.stdin.read().split("\n")
+    for i, l in enumerate(lines):
+        if not re.search(r"permission denied|error code: 13", l, re.I):
+            continue
+        text = l + "\n" + (lines[i + 1] if i + 1 < len(lines) and re.match(r"\s*file:\s", lines[i + 1]) else "")
+        for p in re.findall("(?:%s|%s)[^\\s,()]+" % (re.escape(lib), re.escape(ir)), text):
+            r = p[len(lib):] if p.startswith(lib) else p[len(ir):]
+            d, b = os.path.split(r)
+            r = os.path.join(d, b.split(".", 1)[0])
+            if r and not set(r.split("/")) & {"", ".", ".."}:
+                rels.add(r)
+    for r in sorted(rels):
+        for p in (files(r) if not full(r) else [p for p in (ir + r + ".setup.json", lib + r + ".trace") if ro(p)]):
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+        print(r)
+elif op == "verify":
+    bad = []
+    for r in sys.stdin.read().split():
+        o, t = st(lib + r + ".olean"), st(lib + r + ".trace")
+        if not (full(r) and o.st_mode & 0o200 and t.st_mode & 0o200 and t.st_mtime_ns >= o.st_mtime_ns):
+            bad.append(r)
+    if bad:
+        print(" ".join(bad)); sys.exit(1)
+'
+  # build_mods: the build in the pinned snapshot ($FCM, under $BUILD_LOCK); brc, blog. REPAIR=1 (the retry of a lost
+  # race on the same snapshot): no fast path and no union; under the lock: the repair, a real build, then the check
+  # that the repaired modules were rebuilt (verify) and that Lake finds everything up to date (--no-build); any of it
+  # failing is a fault (exit 97), never an accept.
+  REPAIR=0
+  build_mods() {
+  # (a want file's first line names the workspace it wants built in: only jobs on the same snapshot share a union)
+  if (( ! REPAIR )) && built; then return 0; fi
+  BUILD=lake; printf '%s\n' "@$FCM" "${mods[@]}" > "$WANT/$ID" 2>/dev/null
+    FW=$(limit 1500 1)
+    blog=$( { flock -w "$FW" 9 || exit 99
+           if (( REPAIR )); then
+             python3 -I -c "$REPAIR_PY" repair "$FCM" < "$W/denied.log" > "$W/repaired" || { echo "the repair failed"; exit 97; }
+             bt=$(limit 1200 1); echo "$bt $(date +%s)" > "$W/build_t"
+             lake_in "$bt" "$W/mods" || exit $?
+             python3 -I -c "$REPAIR_PY" verify "$FCM" < "$W/repaired" > "$W/stale" ||
+               { echo "after the repair, not rebuilt here as new files: $(head -c 2000 "$W/stale")"; exit 97; }
+             lake_in "$(limit 300 1)" "$W/mods" --no-build || { echo "after the repair, Lake does not find the modules up to date"; exit 97; }
+             exit 0
+           fi
+           built && exit 0
+           find "$WANT" -maxdepth 1 -name 'j_*' -mmin +90 -delete 2>/dev/null; sweep_want
+           # (the want files are lts-owned and hold only names that passed the import check above)
+           # (a file without that line, from an older lts-check, counts for the legacy workspace only)
+           for f in "$WANT"/j_*; do w=$(head -n1 "$f" 2>/dev/null); [[ $w == @* ]] || w=@$ST/fcmain
+             [[ $w == "@$FCM" ]] && cat "$f"; done 2>/dev/null |
+             grep -E '^(OMAStatements|OMAReductions|FormalConjectures)\.' | sort -u > "$W/union"
+           if (( $(wc -l < "$W/union") > ${#mods[@]} )); then
+             lake_in "$(limit 900 1)" "$W/union" > "$W/union.log" 2>&1
+             built && exit 0
+           fi
+           bt=$(limit 1200 1); echo "$bt $(date +%s)" > "$W/build_t"
+           lake_in "$bt" "$W/mods"; } 9>"$BUILD_LOCK" 2>&1 )
+  brc=$?; rm -f "$WANT/$ID"; }
+  brc=0 blog=''; build_mods
+  # A lost race: Lake failed writing a file of the pinned snapshot's build tree it may not write ("permission
+  # denied": a read-only output shared by hardlink with another snapshot, e.g. left by a harvest that was interrupted,
+  # see lts-snap heal). Never a verdict from that build: retried once on the newest snapshot (pin again; on a new one
+  # the shortest rule and lint run again, so the whole check reads that one). When the newest is still ours: the
+  # repair above (only the files Lake was refused, of the modules named in its "permission denied" lines), a real
+  # build, and its check. A second failure is a fault, as any failed build.
+  if (( brc != 0 && brc != 99 && brc != 124 && brc != 137 )) && [[ $ENV_PINNED == true ]] &&
+     grep -aqiE 'permission denied|error code: 13' <<< "$blog"; then
+    TM[build_retry]=1; was=$SNAPC; repin
+    if [[ $SNAPC != "$was" ]]; then
+      prechecks; have_mods; printf '%s\n' "${mods[@]}" > "$W/mods"
+    else
+      # (the same snapshot; env_commit is the same commit again: repin looked oma_commit up again)
+      [[ $ENV_COMMIT == "$PRE_COMMIT" ]] || prechecks
+      printf '%s\n' "$blog" > "$W/denied.log" || fault "server: cannot write the work dir"; REPAIR=1
+    fi
+    brc=0 blog=''; build_mods
+  fi
+  BUILD_MS=$(( ($(date +%s%N) - bs) / 1000000 )); TM[build_ms]=$BUILD_MS
+  # modules Lake compiled for this check: its own build (build_modules) and a union build it ran for waiting jobs too
+  # (build_union_modules); Lake prints one "Built <module>" line per compiled module
+  TM[build_modules]=$(grep -ac 'Built ' <<< "$blog"); nu=$(grep -ac 'Built ' "$W/union.log" 2>/dev/null); TM[build_union_modules]=${nu:-0}
+  (( brc == 99 )) && tfault "timeout: waited over $FW s for the module build lock" "$FW" build
+  if (( brc == 124 || brc == 137 )); then
+    read -r BT BSTART < "$W/build_t" 2>/dev/null || { BT=1200; BSTART=$START; }
+    # `timeout -k` reports 137 when the grace ran out too
+    (( brc == 137 && $(date +%s) - BSTART >= BT )) && brc=124
+    (( brc == 124 )) && tfault "timeout: building imported module(s) ${mods[*]} over $BT s" "$BT" build "$(tail -c 8000 <<< "$blog")"
+  fi
+  (( brc == 0 )) || fault "could not build imported module(s) ${mods[*]} (exit $brc${TM[build_retry]:+, after a retry})" "$(tail -c 8000 <<< "$blog")"
+fi
+
+now_ms; SETUP0=$NOW
+cd "$FCM" || fault "server: cannot enter $FCM"
+# tools/check.sh compiles statements and reductions with -DautoImplicit=false -DrelaxedAutoImplicit=false (proofs with
+# Lean's defaults). leanfast 0.2.0-rc9t-opts1 serves `lean -D NAME=VALUE FILE` (options in its request and cache key);
+# OPTS_ENGINE=stock runs those two types on stock Lean 4.33.1 instead, in a 6G systemd scope and bwrap (rollback).
+TYPE=$(jq -r '.type // ""' <<< "$LINT")
+# what is left of the budget, 20 s kept for the answer (the kill grace below is 10 s)
+TIMEOUT=$(limit "${LTS_CHECK_TIMEOUT:-1800}" 30)
+ENGINE=leanfast
+LOPTS=()
+[[ $TYPE == statement || $TYPE == reduction ]] && LOPTS=(-DautoImplicit=false -DrelaxedAutoImplicit=false)
+THM=$(jq -r '.theorem // "" | strings' <<< "$LINT")
+[[ $THM =~ ^[A-Za-z0-9_.\'«»]+$ ]] || fault "lint: no usable theorem name in main's lint result (${THM:0:80})"
+[[ $TYPE =~ ^(proof|step|reduction|statement)$ ]] || fault "lint: unknown file type '${TYPE:0:40}' in main's lint result"
+# The file that is compiled: tools/check.sh's, byte for byte, built the way check.sh builds it (same code, same order):
+#   the submission (for a value problem, main's tools/oma_audit.lean inserted right after the import header),
+#   then the statement guard line, `#print "<marker>"`, and `#print axioms _root_.<thm>` (or `#oma_axioms ... skipping`).
+# The marker: check.sh uses a random one per run; here it is an HMAC of the compiled text and the options under a
+# server key ($KEY, lts-only, made at the top), so it is as unguessable for the file, and identical submissions still
+# compile identical bytes (leanfast's cache). A file cannot contain its own marker (the marker hashes the file).
+SKIPAX=$(jq -r '(.skipAxiomsOf // []) | length' <<< "$LINT")
+# check.sh's INSERT: main's tools/oma_guard.lean (the trusted statement guard; every non-statement file) and, for a
+# value problem, tools/oma_audit.lean, right after the import header ("" = nothing inserted; ":"-separated)
+INSERT=""
+if [[ $TYPE != statement ]]; then
+  [ -s "$OM/tools/oma_guard.lean" ] || fault "server: main's tools/oma_guard.lean is not checked out"
+  INSERT=$OM/tools/oma_guard.lean
+fi
+if (( SKIPAX )); then
+  [ -s "$OM/tools/oma_audit.lean" ] || fault "server: main's tools/oma_audit.lean is not checked out"
+  INSERT="$INSERT:$OM/tools/oma_audit.lean"
+fi
+mkdir -p "$W/run" || fault "server: cannot make the run dir"
+# prints: after added guard_first guard_last marker_line audit_line nonce (lint's result on stdin: no size limit)
+# (after/added: check.sh's numbers for the inserted audit lines; 0 0 when nothing is inserted)
+SUBMETA=$(python3 -I -c '
+import hashlib, hmac, json, re, sys
+srcf, insf, keyf, opts, outf = sys.argv[1:6]
+d = json.loads(sys.stdin.read())
+src = open(srcf, "rb").read().decode("utf-8", "surrogateescape")
+# ---- check.sh: GUARD (verbatim) ----
+t = d.get("target") or ""; th = d.get("theorem") or ""; ty = d.get("type")
+guard = ""
+if not t or not th or ty == "statement":
+    pass
+else:
+    part = r"(?:«[^«»\n\r]+»|(?!\d)[\w\u2080-\u209c\u1d62-\u1d6a\u2c7c][\w\x27!?\u2080-\u209c\u1d62-\u1d6a\u2c7c]*)"
+    name = re.compile(r"%s(?:\.%s)*" % (part, part))
+    def absolute(n):
+        n = n[len("_root_."):] if n.startswith("_root_.") else n
+        if not name.fullmatch(n):
+            print("BADNAME"); sys.exit()
+        return n
+    target = ("@" + absolute(t[len("type_of% @"):])) if t.startswith("type_of% @") else absolute(t)
+    th = absolute(th)
+    if ty == "reduction":
+        ns = th[: -len(".main")]
+        spec = ["reduction", th, target] + ["%s.H%d" % (ns, i) for i in range(1, len(d.get("hypotheses") or []) + 1)]
+    elif d.get("skipAxiomsOf"):
+        spec = ["value", th, target, absolute(d["skipAxiomsOf"][0])]
+    elif th.endswith(".disproof"):
+        spec = ["disproof", th, target]
+    else:
+        spec = ["proof", th, target]
+    guard = "#oma_guard %s" % " ".join(spec)
+th = d.get("theorem") or ""
+if bool(guard) != bool(insf.split(":")[0]):
+    print("BADINSERT"); sys.exit()
+# ---- check.sh: oma_guard.lean / oma_audit.lean after the import header (verbatim scanner) ----
+after = added = 0
+if insf:
+    audit = "".join(open(f, encoding="utf-8").read() for f in insf.split(":") if f)
+    audit = re.sub(r"\Aimport Lean\n", "", audit)
+    i, end, n = 0, 0, len(src)
+    module = re.compile(r"(?:«[^»]*»|[^\s«/-])+")
+    while i < n:
+        if src[i] in " \t\r\n":
+            i += 1
+        elif src.startswith("--", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif src.startswith("/-", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if src.startswith("-/", i):
+                    depth, i = depth - 1, i + 2
+                elif src.startswith("/-", i):
+                    depth, i = depth + 1, i + 2
+                else:
+                    i += 1
+            if depth:
+                break
+        elif re.match(r"import(?![\w.\x27!?«])", src[i:i + 7]) and src.startswith("import", i):
+            i += 6
+            while i < n:
+                if src[i] in " \t\r\n":
+                    i += 1
+                elif src.startswith("--", i):
+                    j = src.find("\n", i)
+                    i = n if j < 0 else j + 1
+                elif src.startswith("/-", i):
+                    depth, i = 1, i + 2
+                    while i < n and depth:
+                        if src.startswith("-/", i):
+                            depth, i = depth - 1, i + 2
+                        elif src.startswith("/-", i):
+                            depth, i = depth + 1, i + 2
+                        else:
+                            i += 1
+                else:
+                    break
+            m = module.match(src, i)
+            if not m:
+                break
+            i = end = m.end()
+        else:
+            break
+    after, added = src[:end].count("\n") + 1, audit.count("\n") + 2
+    src = src[:end] + "\n" + audit + "\n" + src[end:]
+# ---- check.sh: the appended lines ----
+skip = d.get("skipAxiomsOf") or []
+if skip:
+    tail = lambda mark: "\n%s\n#print \"%s\"\n#oma_axioms _root_.%s skipping%s\n" % (guard, mark, th, "".join(" _root_." + s for s in skip))
+else:
+    tail = lambda mark: "\n%s\n#print \"%s\"\n#print axioms _root_.%s\n" % (guard, mark, th)
+key = open(keyf, "rb").read()
+nonce = "OMA_AUDIT_" + hmac.new(key, (opts + "\0" + src + tail("")).encode("utf-8", "surrogateescape"), hashlib.sha256).hexdigest()[:32]
+full = src + tail(nonce)
+open(outf, "wb").write(full.encode("utf-8", "surrogateescape"))
+audit_line = full.count("\n")
+print(after, added, src.count("\n") + 2, audit_line - 2, audit_line - 1, audit_line, nonce)
+' "$W/$B" "$INSERT" "$KEY" "${LOPTS[*]}" "$W/run/$B" <<< "$LINT")
+[[ $SUBMETA == BADNAME ]] && fault "statement guard: lint named the theorem or target with characters that are not a Lean name"
+[[ $SUBMETA == BADINSERT ]] && fault "server: the statement guard and its inserted command disagree"
+read -r INS_AFTER INS_ADDED GUARD_FIRST GUARD_LAST MARK_LINE AUDIT_LINE NONCE <<< "$SUBMETA"
+[[ $AUDIT_LINE =~ ^[0-9]+$ && $NONCE =~ ^OMA_AUDIT_[0-9a-f]{32}$ ]] || fault "server: could not build the audited file"
+RUNF=$W/run/$B
+if ! (( ${#LOPTS[@]} )) || [[ $OPTS_ENGINE != stock ]]; then
+  # leanfast's result cache keys on the file name as given (Lean prints it in every message), and $W is new for every
+  # job, so a key never repeated. Identical submissions (same path, options and bytes) run on one content-addressed
+  # path instead: /srv/lts/work/c/<sha256>/<B>. Each job holds a shared flock on <dir>.lock while it uses the path;
+  # at exit, a job that gets the lock exclusively is the last user and removes both.
+  C=$ST/work/c
+  H=$( { printf '%s\0' "$P" ${LOPTS[@]+"${LOPTS[@]}"}; cat "$RUNF"; } | sha256sum | cut -c1-64)
+  [[ $H =~ ^[0-9a-f]{64}$ ]] || fault "server: cannot hash the file"
+  CD=$C/$H
+  # (named in the work dir for lts-kill: SIGKILL skips the EXIT trap, so lts-kill removes the copy of a killed job)
+  echo "$H" > "$W/cd" || fault "server: cannot write the work dir"
+  mkdir -p "$C" || fault "server: cannot make $C"
+  # left behind by killed jobs (lts-kill, SIGKILL): removed once nobody holds their lock (retention: within minutes)
+  # shellcheck disable=SC2094  # the lock file is only opened for its flock
+  find "$C" -maxdepth 1 -name '*.lock' -mmin +1 2>/dev/null | while read -r l; do
+    ( flock -xn 8 && rm -rf "${l%.lock}" "$l" ) 8>>"$l"; done
+  for _ in 1 2 3 4 5; do
+    exec {LK}>>"$CD.lock" || fault "server: cannot open the content lock"
+    # (normally held exclusively only for a moment, by the last user removing the dir; bounded by the budget too)
+    lw=$(limit 60 1)
+    flock -s -w "$lw" "$LK" || { (( lw < 60 )) && tfault "timeout: waited over $lw s for the content lock" "$lw" lean
+                                 fault "server: content lock busy"; }
+    # the last user of a previous round may have removed this lock file while we waited: then take the new one
+    [[ $(stat -c %d:%i "$CD.lock" 2>/dev/null) == "$(stat -L -c %d:%i "/proc/self/fd/$LK")" ]] && break
+    exec {LK}>&-; LK=
+  done
+  [[ -n $LK ]] || fault "server: cannot hold the content lock"
+  # same name, same bytes: a copy another job put there is as good as ours (tmp + rename: never seen half-written)
+  # shellcheck disable=SC2015  # fault exits; it runs only when a step failed
+  mkdir -p "$CD" && { cmp -s "$RUNF" "$CD/$B" || { cp "$RUNF" "$CD/.$ID" && mv -f "$CD/.$ID" "$CD/$B"; }; } ||
+    fault "server: cannot stage the content path"
+  RUNF=$CD/$B
+fi
+tm setup_ms "$SETUP0"
+s=$(date +%s%N)
+if (( ${#LOPTS[@]} )) && [[ $OPTS_ENGINE == stock ]]; then
+  ENGINE=stock
+  # shellcheck disable=SC2024  # out.log is meant to be written as lts, by this script, not by root
+  sudo -n /usr/bin/systemd-run --quiet --scope -p MemoryMax=6G -p MemorySwapMax=0 --uid="$(id -u)" --gid="$(id -g)" -- \
+    timeout -k 10 "$TIMEOUT" bwrap --unshare-all --die-with-parent --new-session --ro-bind / / "${HIDEKEY[@]}" --tmpfs /tmp --dev /dev --proc /proc \
+      --chdir "$FCM" env -i PATH=/usr/bin:/bin HOME=/tmp LEAN_PATH="$LEAN_PATH" \
+      /mnt/oma/elan/toolchains/leanprover--lean4---v4.33.1/bin/lean "${LOPTS[@]}" "$RUNF" \
+    > "$W/out.log" 2>&1
+  RC=$?
+  # the scope must have been made (sudo refused = no cap = no verdict)
+  grep -aq '^sudo: ' "$W/out.log" && RC=70
+else
+  env -i PATH=/usr/bin:/bin HOME=/home/lts LEANFAST_NO_RETENTION=1 LEANFAST_LOCAL="$LEANFAST_LOCAL" LEANFAST_SOCKET="$LEANFAST_SOCKET" LEAN_PATH="$LEAN_PATH" \
+    timeout -k 10 "$TIMEOUT" "$REL/bin/lean" ${LOPTS[@]+"${LOPTS[@]}"} "$RUNF" > "$W/out.log" 2>&1
+  RC=$?
+fi
+ms=$(( ($(date +%s%N) - s) / 1000000 )); TM[lean_ms]=$ms; now_ms; LEAN_END=$NOW
+# `timeout -k` reports 137 when the grace ran out too
+(( RC == 137 && ms >= TIMEOUT * 1000 )) && RC=124
+# hit or miss: the leanfast client does not say; leanfastd's verdict log has this request's line (written just after
+# the answer) with path "cache" for a stored result. First line for our file name since we started.
+CACHE=
+if [[ $ENGINE == leanfast ]] && (( RC == 0 || RC == 1 )); then
+  VD=/var/lib/leanfast/state/store/verdicts
+  mapfile -t days < <(printf '%s\n' "$(date -u -d "@$((s / 1000000000))" +%F)" "$(date -u +%F)" | uniq)
+  for _ in $(seq 20); do
+    CACHE=$(for d in "${days[@]}"; do
+              tail -c 4000000 "$VD/$d.jsonl" 2>/dev/null; done | grep -F "\"file\":\"$RUNF\"" |
+            jq -r --argjson t $((s / 1000000)) 'select(.ts >= $t) | if .path == "cache" then "hit" else "miss" end' 2>/dev/null | head -1)
+    [[ -n $CACHE ]] && break; sleep 0.05
+  done
+fi
+tm cache_ms "$LEAN_END"
+# The log shown, in the submitted file's line numbers (check.sh does the same for the inserted audit lines).
+# Head 7,000 + tail 12,000 bytes of Lean's output (under the gateway's 20,000-character log cap): on a huge output the tail
+# alone lost the first positioned error.
+loghead() { local f=$1 n; n=$(stat -c %s "$f" 2>/dev/null || echo 0)
+  if (( n <= 19000 )); then cat "$f"
+  else head -c 7000 "$f"; printf '\n…[%d bytes elided]…\n' $(( n - 19000 )); tail -c 12000 "$f"; fi; }
+log=$(loghead "$W/out.log" | sed -e "s|$W/run/||g" -e "s|$W/||g" -e "s|${CD:-$W}/||g" |
+  python3 -I -c '
+import re, sys
+b, after, added = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+pat = re.compile(re.escape(b) + r":(\d+):(\d+):")
+def fix(m):
+    n = int(m.group(1))
+    return "%s:%d:%s:" % (b, n - added if added and n >= after + added else n, m.group(2))
+for line in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\n"):
+    sys.stdout.buffer.write((pat.sub(fix, line, count=1) + "\n").encode("utf-8", "surrogateescape"))
+' "$B" "$INS_AFTER" "$INS_ADDED" | head -c 204800)
+CHECKS+=(compile)
+# main's tools/check.sh as reviewed for parity: /srv/lts/parity_checksh (root-owned, one sha256 per line) lists the
+# versions this script reproduces. When it exists and main's check.sh is not in it, an accept is not vouched for
+# (fault, the GitHub checker decides); rejections stay (they are Lean errors, the shortest rule or the audit).
+CHECKSH_SHA=$(sha256sum "$OM/tools/check.sh" 2>/dev/null | cut -c1-64)
+PARITY=unpinned
+if (( HAVE_PARITY )); then
+  if [[ -n $CHECKSH_SHA ]] && grep -qx "$CHECKSH_SHA" <<< "$PARITY_SHAS"; then PARITY=reviewed; else PARITY=changed; fi
+fi
+# the gate (an accept on an unreviewed check.sh is a fault) is PARITY_GATE, kept apart from the label: a shadow
+# answer is labelled "shadow" but faults like any other on an unreviewed check.sh (review r6, finding 1)
+PARITY_GATE=$PARITY
+[[ $SHADOW == true ]] && PARITY=shadow
+# the log, the reason and the axioms go to jq through pipes (see fault): one argument may not pass 128 KB
+res() { pinned_still; tm post_ms "$LEAN_END"; jq -nc --argjson env "$(envj)" --arg v "$1" --rawfile r <(printf %s "$2") --argjson rc "$RC" --argjson ms "$ms" --rawfile log <(printf %s "$log") --arg lc "${LINT_COMMIT:-}" --argjson lm "${LINT_MS:-0}" --arg en "$ENGINE" --arg ty "${TYPE:-}" --arg to "${TO:-0}" --arg tos "$TIMEOUT" --arg bd "${BUILD:-none}" --argjson bms "${BUILD_MS:-0}" --arg ca "$CACHE" \
+  --argjson ch "$(printf '%s\n' "${CHECKS[@]}" | jq -R . | jq -sc 'map(select(. != ""))')" --arg fc "${3:-}" --argjson sx "$SHORTEST_X" \
+  --arg cs "${CHECKSH_SHA:-}" --arg par "$PARITY" --rawfile ax <(printf %s "${AXIOMS:-}") --arg ao "${AUDIT_OUTPUT:-}" \
+  "$JQFIT"'{verdict: $v, reason: $r, checks: $ch, exit_code: $rc, elapsed_ms: $ms, lean_ms: $ms, build: $bd, build_ms: $bms, log: $log, lint_commit: $lc, lint_ms: $lm, engine: $en, type: $ty, parity: $par}
+   + (if $fc != "" then {failed_check: $fc} else {} end) + $sx
+   + (if $cs != "" then {checker_sha256: $cs} else {} end)
+   + (if $ax != "" then {axioms: ($ax | split(", "))} else {} end)
+   + (if $ao != "" and $ao != "none" then {audit_output: $ao} else {} end)
+   + (if $to == "1" then {timed_out: true, timeout_s: ($tos | tonumber), timeout_phase: "lean"} else {} end)
+   + (if $ca != "" then {cache: $ca} else {} end) + $env | fit'; exit 0; }
+
+case $RC in
+  0) ;;
+  1) ;;
+  124) TO=1; res fault "timeout: Lean over ${TIMEOUT} s";;
+  137) res fault "leanfast: killed (memory, capacity or quarantine)";;
+  70) res fault "$ENGINE: internal error (or the memory scope could not be made)";;
+  75) res fault "leanfast: no server answered";;
+  130) res fault "leanfast: cancelled";;
+  134) res fault "leanfast: server crash";;
+  *) res fault "leanfast: exit $RC (no verdict)";;
+esac
+# leanfast's own stderr lines (bug filed, failover, handed over) mean the answer is not a plain verdict
+# (grep -a here and below: a NUL in Lean's output would make grep call the log binary and print none of its lines)
+grep -aq '^leanfast: ' "$W/out.log" && res fault "leanfast: $(grep -am1 '^leanfast: ' "$W/out.log" | cut -c11-200)"
+errs=$(grep -aoE "^$RUNF:[0-9]+:[0-9]+: error" "$W/out.log" | sed -E 's/.*:([0-9]+):[0-9]+: error/\1/')
+if (( RC == 1 )); then
+  # a genuine error must be in the body or the appended guard/audit lines; import/olean failures are the server's problem
+  [ -n "$errs" ] || res fault "exit 1 without an error line"
+  if grep -aEqi "unknown module prefix|object file|does not exist|failed to (load|open|read)|unknown package|could not resolve import|invalid \.olean|olean.*(version|header)|Permission denied|out of memory|stack overflow|deep recursion" "$W/out.log"; then
+    res fault "import or environment failure (not the file's fault)"
+  fi
+  where=""
+  for l in $errs; do
+    (( l <= hdr )) && res fault "error in the import header (line $l)"
+    (( INS_ADDED && l > INS_AFTER && l < INS_AFTER + INS_ADDED )) && res fault "server: main's inserted tools/oma_guard.lean or oma_audit.lean did not elaborate (line $l)"
+    (( l == MARK_LINE )) && res fault "server: the audit marker line did not elaborate"
+    if (( l >= GUARD_FIRST && l <= GUARD_LAST )); then where+=" guard"
+    elif (( l == AUDIT_LINE )); then where+=" axioms"
+    else where+=" compile"; fi
+  done
+  # check.sh's verdict for all three: rejected, "does not compile" (one Lean run); which part failed is told apart here
+  # (a statement has no guard and its audit line is not read: any error there is a compile error, as in check.sh)
+  if [[ $TYPE == statement ]]; then where=compile; else CHECKS+=(guard axioms); fi
+  if [[ $where == *compile* ]]; then res rejected "does not compile" compile
+  elif [[ $where == *guard* ]]; then
+    res rejected "does not compile: the statement guard failed (the theorem is not the catalogued statement, read from the root namespace)" guard
+  else res rejected "does not compile: the axiom audit command failed (no _root_.$THM)" axioms
+  fi
+fi
+# RC 0
+[ -z "$errs" ] || res fault "exit 0 with error lines"
+# check.sh's own scan on exit 0 is broader: any `L:C: error` line, whatever file it names, is "compiler reported
+# errors" (review r6, finding 5: no accept where CI rejects)
+grep -aqE '(^|:)[0-9]+:[0-9]+: error' "$W/out.log" && res rejected "compiler reported errors" compile
+if [[ $TYPE == statement ]]; then
+  # check.sh: a statement keeps exactly one sorry; its audit line runs but its report is not read
+  [[ $PARITY_GATE == changed ]] && res fault "parity: main's tools/check.sh changed (sha256 $CHECKSH_SHA) since this checker was reviewed against it; the GitHub checker decides"
+  res accepted "the statement compiles; it now needs a human review of the translation"
+fi
+CHECKS+=(guard axioms)
+# The axiom audit, read only after the secret marker (check.sh's rules, on Lean's plain output: leanfast serves
+# `lean FILE`, not `lean --json`). Lean 4.33.1 (stock and leanfast alike) prints an information message as its bare
+# text, without position or severity ("bare"); a warning or error as FILE:L:C: warning: |error: text, and a positioned
+# information message, should a Lean print one, as FILE:L:C: [info: ]text ("positioned"). The file's own path is
+# unknowable to the submission (a content-addressed dir named by a hash of the audited bytes), as is the marker (an
+# HMAC under a key it cannot read, over its own bytes). The rules (check.sh's, made safe for plain text):
+#   exactly one line holds the marker and it is the marker command's whole message: the marker alone (bare), or
+#   positioned at (MARK_LINE, 0, info); none at all: no axiom report (rejected); anything else: a fault;
+#   after it, exactly one report-shaped text ("depends? on (any )?axioms", raw lines included), reading
+#   'THM' does not depend on any axioms | 'THM' depends on axioms: [..] (a long list wrapped over lines), and
+#     positioned: it is the audit command's message (AUDIT_LINE, 0, info);
+#     bare: it is the message right after the marker's (the next command's, the audit's: nothing a file could print
+#     comes between two of our own commands), itself bare;
+#   none, or two or more, or one in the wrong place or form: no axiom report (rejected), as in check.sh; but in bare
+#   mode a report not right after the marker is a fault (never an accept, never a rejection);
+#   any other text after the marker but positioned warnings: a fault (plain text is more ambiguous than JSON lines).
+# A fake report printed before the marker is never read; one after it next to the real one makes two (rejected).
+# Mode: "positioned" | "bare", reported as audit_output.
+AXR=$(python3 -I -c '
+import re, sys
+logf, runf, nonce, mark, audit = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+guard_line = int(sys.argv[6])   # 0: no statement guard (a statement)
+thm = sys.stdin.read().rstrip("\n")   # (on stdin: no size limit)
+lines = [l.rstrip("\r") for l in open(logf, "rb").read().decode("utf-8", "surrogateescape").split("\n")]
+pos = re.compile(re.escape(runf) + r":(\d+):(\d+): (.*)\Z", re.S)
+def parse(line):
+    # (line, column, severity, text); line None for a line without a position
+    m = pos.match(line)
+    if not m:
+        return None, None, None, line
+    text, sev = m.group(3), "info"
+    for s in ("info", "warning", "error"):
+        if text.startswith(s + ": "):
+            sev, text = s, text[len(s) + 2:]
+            break
+    return int(m.group(1)), int(m.group(2)), sev, text
+def say(mode, verdict, rest=""):
+    print(mode, verdict, rest); sys.exit()
+marks = [i for i, l in enumerate(lines) if nonce in l]
+if not marks:
+    say("none", "NOAX")
+if len(marks) != 1:
+    say("none", "UNCLEAR")
+ln, col, sev, text = parse(lines[marks[0]])
+if text != nonce or (ln is not None and (ln, col, sev) != (mark, 0, "info")):
+    say("none", "UNCLEAR")
+mode = "bare" if ln is None else "positioned"
+# check.sh NOGUARD: the trusted guard (the command right before the marker) said "OMA guard: ok" as its own message.
+# Plain text: the last line before the marker line that is not a positioned warning must be that message, bare or
+# positioned at (guard_line, 0, info). Not there and nowhere else: rejected, as in check.sh; seen elsewhere: a fault.
+if guard_line:
+    ok = "OMA guard: ok"
+    k = marks[0] - 1
+    while k >= 0 and parse(lines[k])[2] == "warning":
+        k -= 1
+    g = parse(lines[k]) if k >= 0 else (None, None, None, "")
+    if not (g[3] == ok and (g[0] is None if mode == "bare" else (g[0], g[1], g[2]) == (guard_line, 0, "info"))):
+        say(mode, "UNCLEAR" if any(ok in l for l in lines) else "NOGUARD")
+rest = lines[marks[0] + 1:]
+shaped = re.compile(r"depends? on (any )?axioms")
+hits = [i for i, l in enumerate(rest) if shaped.search(l)]
+if len(hits) != 1 or len(shaped.findall("\n".join(rest))) != 1:
+    say(mode, "NOAX")
+h = hits[0]
+ln, col, sev, first = parse(rest[h])
+if mode == "positioned" and (ln, col, sev) != (audit, 0, "info"):
+    say(mode, "NOAX")
+if mode == "bare":
+    if ln is not None:
+        say(mode, "NOAX")
+    if h != 0:
+        say(mode, "UNCLEAR")
+block, j = [first], h + 1
+# a long list is wrapped by the Lean formatter: its continuation lines run to the closing bracket
+if "depends on axioms: [" in first and "]" not in first:
+    while j < len(rest) and "]" not in block[-1]:
+        block.append(rest[j]); j += 1
+for k, l in enumerate(rest):
+    if h <= k < j or not l.strip():
+        continue
+    if parse(l)[2] != "warning":
+        say(mode, "UNCLEAR")
+report = re.sub(r"\s+", " ", " ".join(block)).strip()
+quoted_thm = re.escape("\x27" + thm + "\x27")
+if re.fullmatch(quoted_thm + r" does not depend on any axioms", report):
+    say(mode, "OK")
+r = re.fullmatch(quoted_thm + r" depends on axioms: \[([^\]]*)\]", report)
+if not r:
+    say(mode, "NOAX")
+ax = {a.strip() for a in r.group(1).split(",") if a.strip()}
+bad = ax - {"propext", "Classical.choice", "Quot.sound"}
+say(mode, "BAD" if bad else "OK", ", ".join(sorted(bad or ax)))
+' "$W/out.log" "$RUNF" "$NONCE" "$MARK_LINE" "$AUDIT_LINE" "$( [[ $TYPE == statement ]] && echo 0 || echo "$GUARD_LAST")" <<< "$THM")
+read -r AUDIT_OUTPUT AX AXIOMS <<< "$AXR"
+case "$AX" in
+  OK)
+    [[ $PARITY_GATE == changed ]] && res fault "parity: main's tools/check.sh changed (sha256 $CHECKSH_SHA) since this checker was reviewed against it; the GitHub checker decides"
+    res accepted "kernel accepted; axioms within propext, Classical.choice, Quot.sound" ;;
+  NOAX) AXIOMS=""; res rejected "no axiom report for $THM" axioms ;;
+  NOGUARD) AXIOMS=""; res rejected "the statement guard did not confirm $THM: it must prove the catalogued statement" guard ;;
+  BAD) res rejected "uses forbidden axioms: $AXIOMS" axioms ;;
+  UNCLEAR) AXIOMS=""; res fault "axiom audit: unexpected output around the audit marker (not read as a verdict)" ;;
+  *) AXIOMS=""; res fault "axiom audit returned an unexpected result" ;;
+esac

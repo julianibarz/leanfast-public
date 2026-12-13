@@ -1,0 +1,22 @@
+[Unit]
+Description=prebuild OMAStatements/OMAReductions of /srv/lts/fcmain beside the checks (low priority, yields the lock to checks)
+After=network-online.target leanfastd.service lts-api.service
+
+[Service]
+User=lts
+Group=lts
+WorkingDirectory=/srv/lts
+ExecStart=/srv/lts/bin/lts-prebuild all 2000
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+MemoryHigh=18G
+MemoryMax=20G
+MemorySwapMax=0
+OOMScoreAdjust=1000
+OOMPolicy=continue
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

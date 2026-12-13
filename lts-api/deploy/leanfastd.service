@@ -1,0 +1,29 @@
+[Unit]
+Description=leanfast Lean checking server (0.2.0-rc9t)
+After=local-fs.target
+
+[Service]
+User=lf
+Group=lf
+Environment=HOME=/var/lib/leanfast
+Environment=LEANFAST_LOCAL=/var/lib/leanfast/config
+ExecStart=/opt/leanfast/0.2.0-rc9t/bin/leanfastd-run
+Restart=always
+RestartSec=2
+MemoryMax=50G
+MemorySwapMax=0
+LimitNOFILE=65536
+PrivateNetwork=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/leanfast
+RuntimeDirectory=leanfast
+RuntimeDirectoryMode=0750
+ReadOnlyPaths=/mnt/oma /srv/lts/work
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+InaccessiblePaths=/srv/lts/api /etc/sudoers.d
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

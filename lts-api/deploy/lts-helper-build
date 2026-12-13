@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Helper prebuild on l2s-lean-3 (user swarm): builds /srv/lts/helper.todo in /srv/lts/fcmain, an exact copy of
+# lts-check-1's workspace (same path, lakefile, toolchain path /mnt/oma/elan, packages /mnt/oma/fc/.lake/packages).
+# This box keeps the plain layout (its /srv/lts is the swarm user's: helper.todo, helper.log, helper.unit.log, fcmain);
+# lts-check-1's root-owned /srv/lts with lts's state dir and snapshots does not apply here (lts-helper-copy maps the
+# paths: prod's current snapshot, its build lock, prod's state dir).
+# Units of N modules, swarm first (below); stops below 15 GB free disk; drops setup.json.
+set -uo pipefail
+FCM=/srv/lts/fcmain B=$FCM/.lake/build LOG=/srv/lts/helper.log N=${1:-1000}
+export PATH=/mnt/oma/elan/bin:/usr/bin:/bin ELAN_HOME=/mnt/oma/elan
+log() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
+freegb() { df -BG --output=avail / | tail -1 | tr -dc 0-9; }
+# swarm Lean work on this box = lean processes not under our own unit
+# The swarm has priority. Busy = any swarm lean process (not in our unit; one that exits before its cgroup is read is
+# not counted), leanfastd's RSS 2 GB over its level when we started, or MemAvailable under 20 GB. The helper starts a
+# unit only after 10 quiet minutes and ends it (TERM, freeing its memory) the moment the swarm is busy.
+other_lean() { local p c n=0; for p in $(pgrep -x lean); do c=$(cat "/proc/$p/cgroup" 2>/dev/null) || continue; [ -n "$c" ] || continue
+  [[ $c == *lts-helper* ]] || n=$((n+1)); done; echo $n; }
+memgb() { awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo; }
+lfd_kb() { local p; p=$(pgrep -f 'leanfastd serve' | head -1); [ -n "$p" ] && ps -o rss= -p "$p" | tr -dc 0-9 || echo 0; }
+LFD0=$(lfd_kb)
+swarm_busy() { (( $(other_lean) > 0 )) || (( $(lfd_kb) > LFD0 + 2097152 )) || (( $(memgb) < 20 )); }
+# quiet: no swarm lean and leanfastd's RSS not growing (by 256 MB) between samples 30 s apart, 20 samples in a row
+wait_quiet() { local q=0 prev cur; prev=$(lfd_kb)
+  while (( q < 20 )); do sleep 30; cur=$(lfd_kb)
+    if (( $(other_lean) > 0 )) || (( cur > prev + 262144 )); then q=0; else q=$((q+1)); fi; prev=$cur; done; LFD0=$(lfd_kb); }
+sweep() { find "$B/ir/OMAStatements" "$B/ir/OMAReductions" -maxdepth 1 -name '*.setup.json' -mmin +1 2>/dev/null |
+  while read -r f; do m=${f#"$B"/ir/}; t=$B/lib/lean/${m%.setup.json}.trace; [ -s "$t" ] && rm -f "$f"; done; }
+mapfile -t all < /srv/lts/helper.todo
+log "start: ${#all[@]} listed, units of $N"
+i=0
+while (( i < ${#all[@]} )); do
+  wait_quiet
+  (( $(freegb) >= 15 )) || { log "stop: disk free $(freegb) GB < 15"; exit 3; }
+  unit=(); i0=$i
+  while (( i < ${#all[@]} && ${#unit[@]} < N )); do
+    m=${all[i]}; i=$((i+1)); f=${m#*.}; l=${m%%.*}
+    [ -s "$B/lib/lean/$l/$f.trace" ] || unit+=("$m")
+  done
+  (( ${#unit[@]} )) || continue
+  s=$(date +%s)
+  setsid lake build "${unit[@]}" > /srv/lts/helper.unit.log 2>&1 &
+  pid=$!
+  while kill -0 $pid 2>/dev/null; do
+    sleep 2
+    if (( $(freegb) < 15 )); then log "disk low: stopping unit"; kill -TERM -$pid; wait $pid; i=$i0; break; fi
+    # the swarm needs the memory: stop the unit outright (a stopped process would keep its memory), retry it later
+    if swarm_busy; then log "swarm busy (lean $(other_lean), leanfastd +$(( ($(lfd_kb) - LFD0) / 1024 )) MB, avail $(memgb) GB): stopping unit"
+      kill -TERM -$pid; wait $pid; i=$i0; break; fi
+  done
+  wait $pid; rc=$?
+  sweep
+  log "unit ${#unit[@]} exit $rc $(( $(date +%s) - s )) s; at $i of ${#all[@]}; free $(freegb) GB"
+done
+log "done"

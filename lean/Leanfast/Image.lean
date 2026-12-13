@@ -668,12 +668,35 @@ imports. Stock Lean has one process per file. A process that checks files with d
 to give each set its own: take the indexes out when a set has been used, put them back before its next
 use, and let no file of another set elaborate in between. -/
 
+/-- What stock's build of a tree on a file's first use of it leaves on the thread that uses it, against a
+use of the tree installed ready-made (`measureCharges`): names drawn from the name generator, the entries
+the evaluation of the dropped keys put into the `Meta` and `Core` caches, and heartbeats beyond those of
+putting these entries into the caches (`applyFirst` puts them into the using thread's own, as stock does).
+And how long the build takes (ns). -/
+structure FirstUse where
+  charge    : Nat := 0
+  ngen      : Nat := 0
+  metaCache : Meta.Cache := {}
+  coreCache : Core.Cache := {}
+  ns        : Nat := 0
+  deriving Inhabited
+
+/-- What stock's first use of each index costs (`FirstUse`; the two maps: heartbeats only, their builds
+are folds). Given to the thread that makes a check's first use of an installed index. -/
+structure IndexCharges where
+  exact : FirstUse := {}
+  rw : FirstUse := {}
+  symbolFrequency : Nat := 0
+  sineQuaNon : Nat := 0
+  deriving Inhabited
+
 structure LibraryIndexes where
   exact : Option (Meta.LazyDiscrTree (Name × Meta.LibrarySearch.DeclMod)) := none
   star  : Option (Array (Name × Meta.LibrarySearch.DeclMod)) := none
   rw    : Option (Meta.LazyDiscrTree (Name × Meta.Rewrites.RwDirection)) := none
   symbolFrequency : Option (NameMap Nat) := none
   sineQuaNon : Option (NameMap (List (Name × Float))) := none
+  charges : IndexCharges := {}
 
 private def exactIndexRef : IO.Ref (Option (Meta.LazyDiscrTree (Name × Meta.LibrarySearch.DeclMod))) :=
   private_decl% Lean.Meta.Tactic.LibrarySearch Lean.Meta.LibrarySearch.ext
@@ -699,9 +722,31 @@ def getLibraryIndexes : IO LibraryIndexes := do
     exact := ← exactIndexRef.get, star := ← starIndexRef.get, rw := ← rwIndexRef.get
     symbolFrequency := ← symbolFrequencyRef.get, sineQuaNon := ← sineQuaNonRef.get }
 
-/-- Installs `x` (`{}`: nothing built yet). Also drops the cached symbol counts of "the current file",
+instance : Inhabited LibraryIndexes := ⟨{}⟩
+
+/-- The set installed now, with its charges (none for a set Lean built). -/
+initialize installedRef : IO.Ref LibraryIndexes ← IO.mkRef {}
+
+@[extern "lf_ix_install"] private opaque ixInstall (exact rw symbolFrequency sineQuaNon exactNs rwNs : UInt64) :
+    BaseIO Unit
+
+@[extern "lf_ix_set_refs"] private opaque ixSetRefs
+    (exact : @& IO.Ref (Option (Meta.LazyDiscrTree (Name × Meta.LibrarySearch.DeclMod))))
+    (rw : @& IO.Ref (Option (Meta.LazyDiscrTree (Name × Meta.Rewrites.RwDirection))))
+    (sf : @& IO.Ref (Option (NameMap Nat))) (sqn : @& IO.Ref (Option (NameMap (List (Name × Float))))) :
+    BaseIO Unit
+
+/-- Installs `x` (`{}`: nothing built yet), resuming `current`'s refinements when supplied. The pristine
+`x` stays available for a check's first use. Also drops the cached symbol counts of "the current file",
 which Lean keeps process-wide too. -/
-def setLibraryIndexes (x : LibraryIndexes) : IO Unit := do
+def setLibraryIndexes (x : LibraryIndexes) (current : Option LibraryIndexes := none) : IO Unit := do
+  let c := if x.exact.isSome then x.charges else {}
+  -- not an `initialize`: an extern cannot run in the interpreter that compiles importing modules
+  ixSetRefs exactIndexRef rwIndexRef symbolFrequencyRef sineQuaNonRef
+  installedRef.set { x with charges := c }
+  ixInstall c.exact.charge.toUInt64 c.rw.charge.toUInt64 c.symbolFrequency.toUInt64 c.sineQuaNon.toUInt64
+    c.exact.ns.toUInt64 c.rw.ns.toUInt64
+  let x := current.getD x
   exactIndexRef.set x.exact
   starIndexRef.set x.star
   rwIndexRef.set x.rw
@@ -2445,6 +2490,283 @@ private unsafe def obtain (rq : Req) : IO (Environment × Stats) := do
   let closure ← walk rq.sp rq.imports rq.level rq.static?
   obtainWith rq closure ((← nowMs) - t0)
 
+/-! ### A cancelled check's own index build
+
+Without installed indexes, stock `exact?`, `apply?` and `rw?` build the index of the imported declarations
+on the check's behalf (`LazyDiscrTree.findImportMatches`), in a context of their own (`createTreeCtx`) that
+has neither the check's cancel token nor a heartbeat limit: a check cancelled there goes on to the end of the
+build (seconds, over Mathlib), and so do its pool tasks. Static link: the callers in libLean.a
+(LibrarySearch, Rewrites) reach `findMatches` and `findMatchesExt` here through `-Wl,--wrap`
+(lean/discrhook.c). While the check's token is not set nothing changes: the stock function runs with an
+entry function that only tests the token first. Once it is set, every constant left is skipped, the
+process-wide references are put back as they were before (no partial index for a later check), and the
+check gets the interrupt that `checkInterrupted` throws. -/
+
+/-- Index builds of a check that its cancel cut short (`cancellableBuild`), since the start. -/
+initialize cutShortBuilds : IO.Ref Nat ← IO.mkRef 0
+
+/-- `cutShortBuilds`. -/
+def indexBuildsCutShort : BaseIO Nat := cutShortBuilds.get
+
+@[extern "lf_dt_real_find_matches"]
+private opaque realFindMatches {α : Type} (ref : @& IO.Ref (Option (Meta.LazyDiscrTree α)))
+    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
+    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
+    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (ty : Expr) : MetaM (Array α)
+
+@[extern "lf_dt_real_find_matches_ext"]
+private opaque realFindMatchesExt {α β : Type} (moduleTreeRef : Meta.LazyDiscrTree.ModuleDiscrTreeRef α)
+    (ref : @& IO.Ref (Option (Meta.LazyDiscrTree α)))
+    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
+    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
+    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (adjustResult : Nat → α → β) (ty : Expr) :
+    MetaM (Array β)
+
+@[extern "lf_ix_first"] private opaque ixFirst (mask nonempty : UInt32) (branch pos : UInt64) : BaseIO UInt64
+@[extern "lf_ix_open"] private opaque ixOpen (bit : UInt32) : BaseIO UInt8
+@[extern "lf_ix_begin"] private opaque ixBegin (check : UInt64) : BaseIO Unit
+@[extern "lf_ix_end"] private opaque ixEnd (check : UInt64) : BaseIO Unit
+@[extern "lf_ix_mark"] private opaque ixMark (check : UInt64) (mask : UInt32) : BaseIO Unit
+
+/-- Puts `f`'s cache entries into this thread's caches and draws its names. -/
+private def mergeFirstUse (f : FirstUse) : MetaM Unit := do
+  let m := f.metaCache
+  modify fun s => { s with cache := {
+    inferType := m.inferType.foldl (·.insert) s.cache.inferType
+    funInfo := m.funInfo.foldl (·.insert) s.cache.funInfo
+    synthInstance := m.synthInstance.foldl (·.insert) s.cache.synthInstance
+    whnf := m.whnf.foldl (·.insert) s.cache.whnf
+    defEqTrans := m.defEqTrans.foldl (·.insert) s.cache.defEqTrans
+    defEqPerm := m.defEqPerm.foldl (·.insert) s.cache.defEqPerm } }
+  let k := f.coreCache
+  modifyThe Core.State fun s => { s with
+    cache := { instLevelType := k.instLevelType.foldl (·.insert) s.cache.instLevelType
+               instLevelValue := k.instLevelValue.foldl (·.insert) s.cache.instLevelValue }
+    ngen := { s.ngen with idx := s.ngen.idx + f.ngen } }
+
+/-- Leaves on the calling thread what stock's build of tree `bit` (1: `exact?`'s, 2: `rw?`'s; 0: nothing, to
+measure) of the installed set leaves (`FirstUse`). -/
+private def applyFirst (bit : UInt32) : MetaM Unit := do
+  if bit == 0 then return
+  let c := (← installedRef.get).charges
+  let f := if bit == 1 then c.exact else c.rw
+  mergeFirstUse f
+  IO.addHeartbeats f.charge
+
+/-- The tree `bit` of the installed set, as it was installed: stock's own build has evaluated no node yet. -/
+private unsafe def installedTreeImpl {α : Type} (bit : UInt32) : BaseIO (Option (Meta.LazyDiscrTree α)) := do
+  let x ← installedRef.get
+  return if bit == 1 then unsafeCast x.exact else if bit == 2 then unsafeCast x.rw else none
+
+@[implemented_by installedTreeImpl]
+private opaque installedTree {α : Type} (bit : UInt32) : BaseIO (Option (Meta.LazyDiscrTree α))
+
+/-- `findMatches` (Lean/Meta/LazyDiscrTree.lean) where `ref` holds an index: the same calls, with what
+stock's build of tree `bit` leaves (`applyFirst`) where it would build it, and the search in the tree as
+installed, whose nodes stock's fresh tree has to evaluate too (others may have evaluated those of `ref`'s).
+`ref` gets the tree it leaves, as stock's build sets it (also over the tree of a build that ended first). -/
+private def findMatchesExtFirst {α β : Type} (moduleTreeRef : Meta.LazyDiscrTree.ModuleDiscrTreeRef α)
+    (ref : IO.Ref (Option (Meta.LazyDiscrTree α)))
+    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
+    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
+    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (adjustResult : Nat → α → β) (bit : UInt32)
+    (ty : Expr) : MetaM (Array β) := do
+  let moduleMatches ← Meta.LazyDiscrTree.findModuleMatches moduleTreeRef ty
+  applyFirst bit
+  let installed ← installedTree bit
+  let src ← if installed.isSome then IO.mkRef installed else pure ref
+  let importMatches ← Meta.LazyDiscrTree.findImportMatches src addEntry droppedKeys constantsPerTask
+    droppedEntriesRef ty
+  if installed.isSome then ref.set (← src.get)
+  return Array.mkEmpty (moduleMatches.size + importMatches.size)
+          |> moduleMatches.appendResultsAux (f := adjustResult)
+          |> importMatches.appendResultsAux (f := adjustResult)
+
+private def findMatchesFirst {α : Type} (ref : IO.Ref (Option (Meta.LazyDiscrTree α)))
+    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
+    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
+    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (bit : UInt32) (ty : Expr) : MetaM (Array α) := do
+  let moduleTreeRef ← Meta.LazyDiscrTree.createModuleTreeRef addEntry droppedKeys droppedEntriesRef
+  let incPrio _ v := v
+  findMatchesExtFirst moduleTreeRef ref addEntry droppedKeys constantsPerTask droppedEntriesRef incPrio bit ty
+
+/-- Runs the stock function `run` given `addEntry`. When `ref` holds an index: the check's first use of an
+installed one (bit `bit` of `lf_ix_first`) runs `first bit` instead (`measure`: always, `first 0`).
+Otherwise the stock function builds the index, stoppable unless the check has no token: see the section's
+comment. Counts the builds a cancel cut short. -/
+@[inline] private def cancellableBuild {α γ : Type} (ref : IO.Ref (Option (Meta.LazyDiscrTree α)))
+    (droppedEntriesRef : Option (IO.Ref (Option (Array α))))
+    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α))) (bit : UInt32)
+    (measure : Bool) (run : (Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α))) → MetaM γ)
+    (first : UInt32 → MetaM γ) : MetaM γ := do
+  let before ← ref.get
+  -- another reference than the two installed ones (a library's own index) is not charged
+  let bit : UInt32 := if unsafe ptrAddrUnsafe ref == ptrAddrUnsafe exactIndexRef then bit
+    else if unsafe ptrAddrUnsafe ref == ptrAddrUnsafe rwIndexRef then bit else 0
+  if before.isSome then
+    if measure then return ← first 0
+    if bit == 0 || (← ixOpen bit) == 0 then return ← run addEntry
+    -- where stock's build would run: `lf_ix_first`
+    let env ← getEnv
+    let branch : UInt64 := if Elab.async.get (← getOptions) then
+      match env.asyncPrefix? with | some n => hash n ||| 1 | none => 0 else 0
+    let pos := (← getRef).getPos?.map (·.byteIdx) |>.getD 0
+    let n ← ixFirst bit bit branch pos.toUInt64
+    return ← if n == 0 then run addEntry else first bit
+  if bit != 0 then discard <| ixFirst bit 0 0 0
+  let some tk := (← readThe Core.Context).cancelTk? | run addEntry
+  let droppedBefore ← droppedEntriesRef.mapM (·.get)
+  let add : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)) := fun c i => do
+    if ← tk.isSet then return #[] else addEntry c i
+  let r ← run add
+  if ← tk.isSet then
+    ref.set before
+    if let (some d, some v) := (droppedEntriesRef, droppedBefore) then d.set v
+    cutShortBuilds.modify (· + 1)
+    throwInterruptException
+  return r
+
+private def findMatchesHooked {α : Type} (measure : Bool) (ref : IO.Ref (Option (Meta.LazyDiscrTree α)))
+    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
+    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
+    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (ty : Expr) : MetaM (Array α) :=
+  cancellableBuild ref droppedEntriesRef addEntry 1 measure
+    (fun add => realFindMatches ref add droppedKeys constantsPerTask droppedEntriesRef ty)
+    (fun b => findMatchesFirst ref addEntry droppedKeys constantsPerTask droppedEntriesRef b ty)
+
+private def findMatchesExtHooked {α β : Type} (measure : Bool) (moduleTreeRef : Meta.LazyDiscrTree.ModuleDiscrTreeRef α)
+    (ref : IO.Ref (Option (Meta.LazyDiscrTree α)))
+    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
+    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
+    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (adjustResult : Nat → α → β) (ty : Expr) :
+    MetaM (Array β) :=
+  cancellableBuild ref droppedEntriesRef addEntry 2 measure
+    (fun add => realFindMatchesExt moduleTreeRef ref add droppedKeys constantsPerTask droppedEntriesRef adjustResult ty)
+    (fun b => findMatchesExtFirst moduleTreeRef ref addEntry droppedKeys constantsPerTask droppedEntriesRef
+      adjustResult b ty)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lf_dt_find_matches]
+private def findMatchesStoppable {α : Type} (ref : IO.Ref (Option (Meta.LazyDiscrTree α)))
+    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
+    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
+    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (ty : Expr) : MetaM (Array α) :=
+  findMatchesHooked false ref addEntry droppedKeys constantsPerTask droppedEntriesRef ty
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lf_dt_find_matches_ext]
+private def findMatchesExtStoppable {α β : Type} (moduleTreeRef : Meta.LazyDiscrTree.ModuleDiscrTreeRef α)
+    (ref : IO.Ref (Option (Meta.LazyDiscrTree α)))
+    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
+    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
+    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (adjustResult : Nat → α → β) (ty : Expr) :
+    MetaM (Array β) :=
+  findMatchesExtHooked false moduleTreeRef ref addEntry droppedKeys constantsPerTask droppedEntriesRef adjustResult ty
+
+/-! ### What a first use costs
+
+Stock builds an index on a file's first use of it, on the thread that uses it (`findImportMatches`,
+`symbolFrequencyMap`, `sineQuaNonTriggerMap`), and the small allocations of that build are heartbeats of
+that thread: a `maxHeartbeats` limit counts them. With a set installed nothing is built, so the thread
+that makes a check's first use of an installed index is charged what stock's build costs instead
+(lean/discrhook.c `lf_ix_first`; the check's uses are counted per pass, `IndexUse.beginPass`). So is a use
+that in stock would start before that build ends, and build the index again: a theorem body runs beside
+the commands after it (`lf_ix_first` places the uses on stock's clock, with the build's time measured
+here). A theorem body inherits its spawning command's accumulated build time as well as any pool wait.
+The window is the measured stock call's time, never the total time spent computing the charges.
+The cost is measured once per set, over the set's environment, by running what stock runs: its own
+`findMatches` and `findMatchesExt` with empty references, against the calls a check makes on the installed
+set (`findMatchesHooked`), each in a `MetaM` of its own; and the calls of the two maps' builds
+(`lf_ix_measure_fold`). The two trees' builds also evaluate the entries under the dropped keys in the
+using thread's `MetaM`: they draw names and fill its caches, which the rest of the file then finds filled
+(fewer heartbeats, other names of metavariables in messages); `applyFirst` does the same, and putting the
+entries into the thread's own caches costs what it costs stock to put them there. A charged use searches
+the tree as installed, as stock searches its fresh one. -/
+
+@[extern "lf_ix_wrapped"] private opaque ixWrapped : Unit → UInt8
+
+@[extern "lf_ix_set_measuring"] private opaque ixSetMeasuring (on : UInt8) : BaseIO Unit
+
+@[extern "lf_ix_measure_fold"] private opaque ixMeasureFold {σ : Type} (which : UInt32)
+    (ext : @& PersistentEnvExtension σ Empty (Array (Array σ))) (env : @& Environment) : BaseIO UInt64
+
+/-- `act` after `setup`, in a `MetaM` of its own over `env`: the heartbeats it allocates on this thread, and the
+caches and the name generator's counter it leaves. -/
+private def measured (env : Environment) (setup : MetaM σ) (act : σ → MetaM β) :
+    IO (Nat × Meta.Cache × Core.Cache × Nat) := do
+  let m : MetaM (Nat × Meta.Cache × Core.Cache × Nat) := do
+    let x ← setup
+    let h0 ← IO.getNumHeartbeats
+    discard <| act x
+    let n := (← IO.getNumHeartbeats) - h0
+    return (n, (← get).cache, (← getThe Core.State).cache, (← getNGen).idx)
+  let ctx : Core.Context := { fileName := "<leanfast index>", fileMap := default, maxHeartbeats := 0 }
+  let (r, _) ← (m.run' {} {}).toIO ctx { env }
+  return r
+
+/-- Stock's use (`a`) against the check's (`b`): the entries of `a`'s caches that `b`'s lack. -/
+private def firstUseOf (a b : Nat × Meta.Cache × Core.Cache × Nat) : FirstUse :=
+  let (n1, m1, k1, i1) := a
+  let (n2, m2, k2, i2) := b
+  let diff {κ ν} [BEq κ] [Hashable κ] (x y : PersistentHashMap κ ν) : PersistentHashMap κ ν :=
+    x.foldl (init := {}) fun r k v => if y.contains k then r else r.insert k v
+  { charge := n1 - n2, ngen := i1 - i2
+    metaCache := { inferType := diff m1.inferType m2.inferType, funInfo := diff m1.funInfo m2.funInfo
+                   synthInstance := diff m1.synthInstance m2.synthInstance, whnf := diff m1.whnf m2.whnf
+                   defEqTrans := diff m1.defEqTrans m2.defEqTrans, defEqPerm := diff m1.defEqPerm m2.defEqPerm }
+    coreCache := { instLevelType := diff k1.instLevelType k2.instLevelType
+                   instLevelValue := diff k1.instLevelValue k2.instLevelValue } }
+
+private def symbolFrequencyExt : PersistentEnvExtension (NameMap Nat) Empty (Array (Array (NameMap Nat))) :=
+  private_decl% Lean.LibrarySuggestions.SymbolFrequency Lean.LibrarySuggestions.symbolFrequencyExt
+
+private def sineQuaNonExt : PersistentEnvExtension (NameMap (List (Name × Float))) Empty
+    (Array (Array (NameMap (List (Name × Float))))) :=
+  private_decl% Lean.LibrarySuggestions.SineQuaNon Lean.LibrarySuggestions.SineQuaNon.sineQuaNonExt
+
+/-- What stock's first use of each index of `x` costs the using thread, over `env` (`x`'s environment). The
+two trees: stock's whole call from empty references against the check's call on `x`, for a target that
+no root matches (nothing of `x` is evaluated). All 0 without the hooks (no static link). -/
+private def measureCharges (env : Environment) (x : LibraryIndexes) : IO IndexCharges := do
+  if ixWrapped () == 0 then return {}
+  let ty := mkRawNatLit 0
+  let lsKeys := Meta.LibrarySearch.droppedKeys
+  let t0 ← IO.monoNanosNow
+  let exactStock ← do
+    let ref ← IO.mkRef none
+    let d ← IO.mkRef none
+    ixSetMeasuring 1
+    try
+      measured env (pure ()) fun _ =>
+        realFindMatches ref lsAddImport lsKeys constantsPerImportTask (some d) ty
+    finally ixSetMeasuring 0
+  let exactNs := (← IO.monoNanosNow) - t0
+  let exactOurs ← do
+    let ref ← IO.mkRef x.exact
+    let d ← IO.mkRef x.star
+    measured env (pure ()) fun _ =>
+      findMatchesHooked true ref lsAddImport lsKeys constantsPerImportTask (some d) ty
+  let rwKeys := Meta.Rewrites.droppedKeys
+  let mod := Meta.LazyDiscrTree.createModuleTreeRef rwAddImport rwKeys
+  let t0 ← IO.monoNanosNow
+  let rwStock ← do
+    let ref ← IO.mkRef none
+    measured env mod fun m =>
+      realFindMatchesExt m ref rwAddImport rwKeys constantsPerImportTask none Meta.Rewrites.incPrio ty
+  let rwNs := (← IO.monoNanosNow) - t0
+  let rwOurs ← do
+    let ref ← IO.mkRef x.rw
+    measured env mod fun m =>
+      findMatchesExtHooked true m ref rwAddImport rwKeys constantsPerImportTask none Meta.Rewrites.incPrio ty
+  -- the heartbeats of putting the entries into empty caches are in both stock's and `applyFirst`'s
+  let net (f : FirstUse) (ns : Nat) : IO FirstUse := do
+    let (n, _) ← measured env (pure ()) fun _ => mergeFirstUse f
+    return { f with charge := f.charge - n, ns }
+  return { exact := ← net (firstUseOf exactStock exactOurs) exactNs
+           rw := ← net (firstUseOf rwStock rwOurs) rwNs
+           symbolFrequency := (← ixMeasureFold 0 symbolFrequencyExt env).toNat
+           sineQuaNon := (← ixMeasureFold 1 sineQuaNonExt env).toNat }
+
 /-! ## Library-search indexes per header state
 
 Built ahead by `primeIndexes` (with `Config.primeIndexes`, in the background for every header state this
@@ -2617,16 +2939,31 @@ where
     if ← primeUnwanted identity then throw <| IO.userError primeStoppedMsg
     let s ← buildIndexSet henv base? (par := if background then primingInPool identity else pure true)
       (stop := primeUnwanted identity)
+    let after ← privateBytes
+    -- Stock's full build measures caller-local caches and names too; the chunked/derived build cannot.
+    -- Transient, and not part of what the set holds (`after`).
+    let t1 ← IO.monoMsNow
+    let charges ← if s.failures == 0 then measureCharges henv s.indexes else pure {}
+    let s := { s with indexes := { s.indexes with charges } }
     logPrime identity background [("ms", toJson s.ms), ("src", toJson (if s.derived then "derived" else "built")),
       ("entries", toJson s.entries), ("failures", toJson s.failures),
-      ("askers", toJson ((← primeAskersRef.get).getD (setKey identity) #[]))]
+      -- Process growth around this build only; concurrent work and allocator reuse can affect it.
+      ("bytes", toJson (match before, after with
+        | some b, some a => some (a - b)
+        | _, _ => (none : Option Nat))),
+      ("bytesKind", toJson "process-private-growth"),
+      ("askers", toJson ((← primeAskersRef.get).getD (setKey identity) #[])),
+      ("chargeMs", toJson ((← IO.monoMsNow) - t1)),
+      ("charges", toJson [charges.exact.charge, charges.rw.charge, charges.symbolFrequency, charges.sineQuaNon]),
+      ("ngen", toJson [charges.exact.ngen, charges.rw.ngen]),
+      ("buildMs", toJson [charges.exact.ns / 1000000, charges.rw.ns / 1000000])]
     -- Every check of the state reads it: no reference counts, so it is never freed (`indexBytesRef`).
     -- Only over a persistent environment: the set shares names and terms with it, and marking walks
     -- into every counted object it reaches, which in a freeable environment other threads count too.
     -- Otherwise it is marked multi-threaded here, before `promise` makes it reachable to other threads.
     let persistent := !(← configRef.get).freeable
     let s ← if persistent then unsafe Runtime.markPersistent s else Runtime.markMultiThreaded s
-    return (s, before, ← privateBytes, persistent)).toBaseIO
+    return (s, before, after, persistent)).toBaseIO
   promise.resolve (r.map (·.1))
   match r with
   | .ok (s, before, after, persistent) =>
@@ -2720,78 +3057,6 @@ def indexesFor (identity : String) : IO (Option LibraryIndexes) := do
   return match t.get with
     | .ok s => if s.failures == 0 then some s.indexes else none
     | .error _ => none
-
-/-! ### A cancelled check's own index build
-
-Without installed indexes, stock `exact?`, `apply?` and `rw?` build the index of the imported declarations
-on the check's behalf (`LazyDiscrTree.findImportMatches`), in a context of their own (`createTreeCtx`) that
-has neither the check's cancel token nor a heartbeat limit: a check cancelled there goes on to the end of the
-build (seconds, over Mathlib), and so do its pool tasks. Static link: the callers in libLean.a
-(LibrarySearch, Rewrites) reach `findMatches` and `findMatchesExt` here through `-Wl,--wrap`
-(lean/discrhook.c). While the check's token is not set nothing changes: the stock function runs with an
-entry function that only tests the token first. Once it is set, every constant left is skipped, the
-process-wide references are put back as they were before (no partial index for a later check), and the
-check gets the interrupt that `checkInterrupted` throws. -/
-
-/-- Index builds of a check that its cancel cut short (`cancellableBuild`), since the start. -/
-initialize cutShortBuilds : IO.Ref Nat ← IO.mkRef 0
-
-/-- `cutShortBuilds`. -/
-def indexBuildsCutShort : BaseIO Nat := cutShortBuilds.get
-
-@[extern "lf_dt_real_find_matches"]
-private opaque realFindMatches {α : Type} (ref : @& IO.Ref (Option (Meta.LazyDiscrTree α)))
-    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
-    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
-    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (ty : Expr) : MetaM (Array α)
-
-@[extern "lf_dt_real_find_matches_ext"]
-private opaque realFindMatchesExt {α β : Type} (moduleTreeRef : Meta.LazyDiscrTree.ModuleDiscrTreeRef α)
-    (ref : @& IO.Ref (Option (Meta.LazyDiscrTree α)))
-    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
-    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
-    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (adjustResult : Nat → α → β) (ty : Expr) :
-    MetaM (Array β)
-
-/-- Builds with the stock function `run` given `addEntry`, unless no index is to be built (`ref` holds one)
-or the check has no token: see the section's comment. Counts the builds a cancel cut short. -/
-@[inline] private def cancellableBuild {α γ : Type} (ref : IO.Ref (Option (Meta.LazyDiscrTree α)))
-    (droppedEntriesRef : Option (IO.Ref (Option (Array α))))
-    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
-    (run : (Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α))) → MetaM γ) : MetaM γ := do
-  let some tk := (← readThe Core.Context).cancelTk? | run addEntry
-  let before ← ref.get
-  if before.isSome then return ← run addEntry
-  let droppedBefore ← droppedEntriesRef.mapM (·.get)
-  let add : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)) := fun c i => do
-    if ← tk.isSet then return #[] else addEntry c i
-  let r ← run add
-  if ← tk.isSet then
-    ref.set before
-    if let (some d, some v) := (droppedEntriesRef, droppedBefore) then d.set v
-    cutShortBuilds.modify (· + 1)
-    throwInterruptException
-  return r
-
-set_option compiler.ignoreBorrowAnnotation true in
-@[export lf_dt_find_matches]
-private def findMatchesStoppable {α : Type} (ref : IO.Ref (Option (Meta.LazyDiscrTree α)))
-    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
-    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
-    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (ty : Expr) : MetaM (Array α) :=
-  cancellableBuild ref droppedEntriesRef addEntry fun add =>
-    realFindMatches ref add droppedKeys constantsPerTask droppedEntriesRef ty
-
-set_option compiler.ignoreBorrowAnnotation true in
-@[export lf_dt_find_matches_ext]
-private def findMatchesExtStoppable {α β : Type} (moduleTreeRef : Meta.LazyDiscrTree.ModuleDiscrTreeRef α)
-    (ref : IO.Ref (Option (Meta.LazyDiscrTree α)))
-    (addEntry : Name → AsyncConstantInfo → MetaM (Array (Meta.LazyDiscrTree.InitEntry α)))
-    (droppedKeys : List (List Meta.LazyDiscrTree.Key)) (constantsPerTask : Nat)
-    (droppedEntriesRef : Option (IO.Ref (Option (Array α)))) (adjustResult : Nat → α → β) (ty : Expr) :
-    MetaM (Array β) :=
-  cancellableBuild ref droppedEntriesRef addEntry fun add =>
-    realFindMatchesExt moduleTreeRef ref add droppedKeys constantsPerTask droppedEntriesRef adjustResult ty
 
 /-- Installs the built indexes of `identity` for the next check (`setLibraryIndexes`); false when they are
 not built yet, and then nothing changes. -/
@@ -2930,7 +3195,8 @@ private def wakeWaiters : BaseIO Unit := do
 
 /-- Takes the indexes of state `identity` and installs `ixs` when no holder has them installed (`own`:
 alone, with nothing installed). `none`: `stop` ended first; else whether this call installed them. -/
-private def lockIndexes (identity : String) (own : Bool) (ixs : LibraryIndexes) (stop : Task Unit) :
+private def lockIndexes (identity : String) (own : Bool) (ixs : LibraryIndexes) (stop : Task Unit)
+    (current : IO.Ref (Option LibraryIndexes)) :
     IO (Option Bool) := do
   repeat
     let p ← IO.Promise.new (α := Unit)
@@ -2950,7 +3216,8 @@ private def lockIndexes (identity : String) (own : Bool) (ixs : LibraryIndexes) 
     | (some true, _) =>
       if own || (← indexLockRef.get).tablesOf != identity then
         for t in ← lazyTablesRef.get do t.reset
-      setLibraryIndexes (if own then {} else ixs)
+      let current ← if own then pure none else current.get
+      setLibraryIndexes (if own then {} else ixs) current
       indexLockRef.modify fun s => { s with busy := false, tablesOf := identity }
       wakeWaiters
       return some true
@@ -3017,6 +3284,8 @@ structure IndexUse where
   wanted   : IO.Ref Nat
   holds    : IO.Ref (Array (IO.Ref Bool))
   ixs      : IO.Ref (Option (Option LibraryIndexes))
+  /-- This pass's refinements, retained when its last command lets go of the process-wide references. -/
+  current  : IO.Ref (Option LibraryIndexes)
   /-- Time blocked by holders of another state (or by a lone holder). -/
   waitMs   : IO.Ref Nat
   /-- Time waiting for the state's indexes to be built. -/
@@ -3025,6 +3294,8 @@ structure IndexUse where
   reruns   : IO.Ref Nat
   /-- Why the first rerun was asked for. -/
   cause    : IO.Ref String
+  /-- The check its thread works for (`currentCheck`): its first uses of the indexes are counted under it. -/
+  check    : UInt64 := 0
 
 /-- The uses of running checks, by an address that identifies the check (its cancel token). -/
 initialize indexUsesRef : IO.Ref (Array (USize × IndexUse)) ← IO.mkRef #[]
@@ -3032,8 +3303,9 @@ initialize indexUsesRef : IO.Ref (Array (USize × IndexUse)) ← IO.mkRef #[]
 def IndexUse.new (identity : String) (owner : USize) : BaseIO IndexUse := do
   let u : IndexUse := {
     identity, mode := ← IO.mkRef 0, wanted := ← IO.mkRef 0, holds := ← IO.mkRef #[]
-    ixs := ← IO.mkRef none, waitMs := ← IO.mkRef 0, buildMs := ← IO.mkRef 0, src := ← IO.mkRef ""
-    reruns := ← IO.mkRef 0, cause := ← IO.mkRef "" }
+    ixs := ← IO.mkRef none, current := ← IO.mkRef none
+    waitMs := ← IO.mkRef 0, buildMs := ← IO.mkRef 0, src := ← IO.mkRef ""
+    reruns := ← IO.mkRef 0, cause := ← IO.mkRef "", check := ← currentCheck }
   indexUsesRef.modify (·.push (owner, u))
   return u
 
@@ -3077,7 +3349,7 @@ private def IndexUse.fetch (u : IndexUse) (stop : Task Unit) : IO (Option (Optio
 private def IndexUse.hold (u : IndexUse) (own : Bool) (ixs : LibraryIndexes) (stop : Task Unit) :
     IO (Option (IO.Ref Bool)) := do
   let t0 ← IO.monoMsNow
-  let r ← lockIndexes u.identity own ixs stop
+  let r ← lockIndexes u.identity own ixs stop u.current
   let ms := (← IO.monoMsNow) - t0
   u.waitMs.modify (· + ms)
   if ms ≥ 10 then logIndex u "wait" [("ms", toJson ms), ("alone", toJson own)]
@@ -3117,6 +3389,8 @@ private def starCount (x : LibraryIndexes) : Nat := x.star.map (·.size) |>.getD
 
 /-- Starts a pass: in modes 1 and 2 takes the indexes for all of it. False: `stop` ended first. -/
 def IndexUse.beginPass (u : IndexUse) (stop : Task Unit) : IO Bool := do
+  ixBegin u.check
+  u.current.set none
   u.wanted.set 0
   let mode ← u.mode.get
   if mode == 0 || !(← configRef.get).indexLock then return true
@@ -3127,11 +3401,29 @@ def IndexUse.beginPass (u : IndexUse) (stop : Task Unit) : IO Bool := do
   if ixs.isNone then u.src.set "own"
   return true
 
+/-- The indexes that command `stx` uses as written (bits of `lf_ix_first`). -/
+private partial def indexMask : Syntax → UInt32
+  | .node _ k args =>
+    let m : UInt32 :=
+      if k == `Lean.Parser.Tactic.rewrites? then 2
+      else if k == `Lean.Parser.Tactic.suggestions then 12
+      else if k == `Lean.Parser.Tactic.tryTrace || k == `Lean.Parser.Tactic.tryTraceWith then 13
+      else if indexKinds.contains k then 1
+      else 0
+    args.foldl (fun m a => m ||| indexMask a) m
+  | .atom _ v => if v == "suggestions" then 12 else if v == "observe?" then 1 else 0
+  | .ident _ _ n _ => if n.toString == "suggestions" then 12 else 0
+  | .missing => 0
+
+@[extern "lf_ix_command"] private opaque ixCommand (check pos : UInt64) : BaseIO Unit
+
 /-- Before command `stx` is elaborated in a pass. The action returned runs with the state after the command
 when everything the command started has ended: false means its result is not to be kept, and `endPass`
 asks for another pass. `none`: `stop` ended while waiting for the indexes. -/
 def IndexUse.beforeCommand (u : IndexUse) (stx : Syntax) (stop : Task Unit) :
     IO (Option (Elab.Command.State → IO (Task Bool))) := do
+  if indexMask stx != 0 then
+    ixCommand u.check (match stx.getPos? with | some p => p.byteIdx | none => 0).toUInt64
   if !(← configRef.get).indexLock then return some fun _ => pure (.pure true)
   let mode ← u.mode.get
   let ownStar (n : Nat) (s : Elab.Command.State) : IO Bool := do
@@ -3151,6 +3443,7 @@ def IndexUse.beforeCommand (u : IndexUse) (stx : Syntax) (stop : Task Unit) :
       return some fun _ => do releaseHold h; return .pure false
     return some fun s => do
       let ok ← ownStar (starCount ixs) s
+      u.current.set (some (← getLibraryIndexes))
       releaseHold h
       return .pure ok
   -- not expected to use them: did it, through a macro?
@@ -3165,6 +3458,12 @@ def IndexUse.beforeCommand (u : IndexUse) (stx : Syntax) (stop : Task Unit) :
         markDirty
         u.want 1 s!"hidden use: {why}"
         return false
+
+/-- Command `stx` was replayed from the store in this pass: as stock elaborates it, it used the indexes it
+names, and a later command's use of them is no first use. -/
+def IndexUse.replayed (u : IndexUse) (stx : Syntax) : BaseIO Unit := do
+  let m := indexMask stx
+  if m != 0 then ixMark u.check m
 
 /-- Whether command `stx` must be elaborated rather than replayed in this pass. -/
 def IndexUse.elaborate (u : IndexUse) (stx : Syntax) : IO Bool := do
@@ -3189,6 +3488,7 @@ holds. -/
 def forgetIndexUses (owner : USize) : IO Unit := do
   let mine ← indexUsesRef.modifyGet fun a => (a.filter (·.1 == owner), a.filter (·.1 != owner))
   for (_, u) in mine do
+    ixEnd u.check
     for h in ← u.holds.get do releaseHold h
 
 /-! ### Checks that run Lean's own command loop (`Engine.checkIsolated`)

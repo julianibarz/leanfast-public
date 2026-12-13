@@ -1,0 +1,5 @@
+[Unit]
+Description=prebuild modules imported by queued lts jobs
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lts-prebuild-feed

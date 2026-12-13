@@ -114,11 +114,14 @@ pub fn log_generation() -> u64 {
 pub struct Limits {
     pub per_hour: u64,
     pub max_bytes: u64,
+    /// Off (`no_retention`): the bundle names the file and its hash (`content_hash`) but does not hold its
+    /// bytes.
+    pub keep_contents: bool,
 }
 
 impl Limits {
     pub fn of(cfg: &crate::config::Config) -> Limits {
-        Limits { per_hour: cfg.bug_max_per_hour, max_bytes: cfg.bug_max_bytes }
+        Limits { per_hour: cfg.bug_max_per_hour, max_bytes: cfg.bug_max_bytes, keep_contents: !cfg.no_retention }
     }
 }
 
@@ -258,7 +261,8 @@ pub fn file(dir: &Path, limits: &Limits, r: &Report) -> Result<Filed, String> {
     if recent >= limits.per_hour {
         return Ok(Filed::Limited(format!("{recent} bundles in the last hour in {} (bug_max_per_hour)", dir.display())));
     }
-    let size = r.contents.map_or(0, |c| c.len() as u64)
+    let kept = r.contents.filter(|_| limits.keep_contents);
+    let size = kept.map_or(0, |c| c.len() as u64)
         + r.log.as_ref().map_or(0, |l| l.len() as u64)
         + r.attach.map_or(0, dir_bytes)
         + r.extra.iter().map(|(_, t)| t.len() as u64).sum::<u64>()
@@ -275,7 +279,7 @@ pub fn file(dir: &Path, limits: &Limits, r: &Report) -> Result<Filed, String> {
     let write = || -> std::io::Result<()> {
         fs::create_dir(&tmp)?;
         let name = safe_name(r.file);
-        if let Some(c) = r.contents {
+        if let Some(c) = kept {
             fs::write(tmp.join(&name), c)?;
         }
         let j = Json::obj()
@@ -284,7 +288,9 @@ pub fn file(dir: &Path, limits: &Limits, r: &Report) -> Result<Filed, String> {
             .with("origin", r.origin)
             .with("kind", r.kind)
             .with("file", r.file)
-            .with("saved_as", r.contents.map(|_| name.clone()))
+            .with("saved_as", kept.map(|_| name.clone()))
+            .with("content_hash", r.contents.map(|c| crate::identity::Key::of_contents(c).hex()))
+            .with("content_bytes", r.contents.map(|c| c.len() as u64))
             .with("argv", Json::Arr(r.argv.iter().map(|a| Json::from(a.as_str())).collect()))
             .with("cwd", r.cwd)
             .with("lean_path", r.lean_path)
@@ -386,7 +392,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lf-bugs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let argv = vec!["dir/a b.lean".to_string()];
-        let lim = Limits { per_hour: 2, max_bytes: 1 << 20 };
+        let lim = Limits { per_hour: 2, max_bytes: 1 << 20, keep_contents: true };
         let Filed::New { id, dir: b } = file(&dir, &lim, &report(b"one", &argv)).unwrap() else { panic!() };
         // "20261129T075201Z-123-0001-<hash>": the second, its milliseconds, this process's count
         assert!(id.len() == 16 + 4 + 5 + 1 + 12 && id.starts_with("20") && stamp_ms(&id).is_some(), "{id}");
@@ -400,7 +406,7 @@ mod tests {
         assert_eq!(file(&dir, &lim, &report(b"one", &argv)).unwrap(), Filed::Again { id: id.clone(), dir: b.clone() });
         assert!(matches!(file(&dir, &lim, &report(b"two", &argv)).unwrap(), Filed::New { .. }));
         assert!(matches!(file(&dir, &lim, &report(b"three", &argv)).unwrap(), Filed::Limited(_)));
-        let tiny = Limits { per_hour: 100, max_bytes: 10 };
+        let tiny = Limits { per_hour: 100, max_bytes: 10, keep_contents: true };
         assert!(matches!(file(&dir, &tiny, &report(b"four", &argv)).unwrap(), Filed::Limited(_)));
         let l = list(&dir).unwrap();
         let bugs = l.get("bugs").and_then(Json::as_arr).unwrap();
@@ -408,6 +414,35 @@ mod tests {
         assert_eq!(bugs.iter().map(|b| b.get("seen_again").and_then(Json::as_u64).unwrap()).sum::<u64>(), 1);
         assert!(!fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".tmp")));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn without_retention_a_bundle_holds_the_hash_not_the_bytes() {
+        let dir = std::env::temp_dir().join(format!("lf-bugs-nr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let argv = vec!["dir/secret.lean".to_string()];
+        let lim = Limits { per_hour: 10, max_bytes: 1 << 20, keep_contents: false };
+        let Filed::New { dir: b, .. } = file(&dir, &lim, &report(b"theorem secret_text", &argv)).unwrap() else { panic!() };
+        assert!(!b.join("secret.lean").exists());
+        let j = Json::parse(&fs::read_to_string(b.join("bug.json")).unwrap()).unwrap();
+        assert_eq!(j.get("saved_as"), Some(&Json::Null));
+        assert_eq!(j.get("content_hash").and_then(Json::as_str), Some(crate::identity::Key::of_contents(b"theorem secret_text").hex().as_str()));
+        for e in walk(&b) {
+            let bytes = fs::read(&e).unwrap();
+            assert!(!bytes.windows(11).any(|w| w == b"secret_text"), "{}", e.display());
+        }
+        // the same bytes again are recognised by their hash
+        assert!(matches!(file(&dir, &lim, &report(b"theorem secret_text", &argv)).unwrap(), Filed::Again { .. }));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn walk(d: &Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+        }
+        out
     }
 
     #[test]

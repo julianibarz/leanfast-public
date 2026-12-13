@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Mac-side copier: modules built by the l2s-lean-3 helper -> lts-check-1 /srv/lts/fcmain, in chunks.
+# Only modules prod lacks; installed into the current main snapshot (or legacy /srv/lts/fcmain) under its build lock (prod prebuild preempted via an empty want file);
+# on prod, lts's files (stage dir, want file, legacy lock) are in its state dir /srv/lts/state when it exists (/srv/lts
+# is root's then; the stage dir is made by lts there, never by root in a dir lts writes), else in /srv/lts.
+# .trace written last; then `lake build --no-build` on the chunk (read-only sandbox). If lake says anything is out
+# of date, the whole chunk's installed files are removed again (prod rebuilds them itself).
+set -uo pipefail
+S=/private/tmp/claude-501/s/646201828737/scratchpad/hcopy; mkdir -p "$S"
+H=l2s-lean-3-via P=lts-check-1 MAX=${MAX:-3000}
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$S/copy.log"; }
+B=/srv/lts/fcmain/.lake/build
+while :; do
+  # finished helper modules (trace older than 2 min)
+  ssh $H "cd $B/lib/lean && { find OMAStatements OMAReductions -maxdepth 1 -name '*.trace' -mmin +2; find FormalConjectures -name '*.trace' -mmin +2; } | sed 's/\.trace\$//'" | sort > "$S/h.all" || { sleep 60; continue; }
+  ssh $P "cd $B/lib/lean && sudo find OMAStatements OMAReductions FormalConjectures -name '*.trace' -size +0 | sed 's/\.trace\$//'" | sort > "$S/p.all" || { sleep 60; continue; }
+  # order: FormalConjectures problem files, statements, reductions. A module's trace is written after its imports'
+  # (the helper builds deps first), so a finished module's imports are in the same snapshot or already on prod.
+  touch "$S/rejected"
+  comm -23 "$S/h.all" "$S/p.all" | grep -vxF -f "$S/rejected" > "$S/todo"
+  { grep '^FormalConjectures/' "$S/todo"; grep '^OMAStatements/' "$S/todo"; grep '^OMAReductions/' "$S/todo"; } | head -n "$MAX" > "$S/chunk"
+  n=$(wc -l < "$S/chunk" | tr -d ' ')
+  done_flag=$(ssh $H 'tail -1 /srv/lts/helper.log 2>/dev/null; systemctl is-active lts-helper' | tr '\n' ' ')
+  # each chunk preempts prod's prebuild unit: wait for a worthwhile chunk unless the helper is done
+  if (( n > 0 && n < ${MIN:-300} )) && [[ $done_flag != *inactive* && $done_flag != *failed* ]]; then sleep 300; continue; fi
+  if (( n == 0 )); then
+    case $done_flag in *inactive*|*failed*) log "helper finished ($done_flag) and nothing left to copy"; exit 0;; esac
+    sleep 300; continue
+  fi
+  scp -q "$S/chunk" $H:/tmp/hc.chunk
+  scp -q "$S/chunk" $P:/tmp/hc.chunk
+  t0=$(date +%s)
+  ssh $H "cd $B && cat /tmp/hc.chunk | while read -r m; do ls lib/lean/\$m.* ir/\$m.c ir/\$m.c.hash 2>/dev/null; done | grep -v '\.setup\.json\$' | tar -cf - -T - | zstd -q -3 -T8" |
+    ssh $P 'set -e; st=/srv/lts/hstage; mk="sudo install -d -o lts -g lts"; [ -d /srv/lts/state ] && { st=/srv/lts/state/hstage; mk="sudo -u lts mkdir"; }; sudo rm -rf $st; $mk $st; zstd -dq | sudo -u lts tar -C $st -xf -; sudo find $st -type f | wc -l' > "$S/staged" || { log "transfer failed"; sleep 60; continue; }
+  # install + verify under the lock
+  out=$(ssh $P 'set -uo pipefail; ST=/srv/lts; [ -d /srv/lts/state ] && ST=/srv/lts/state; st=$ST/hstage
+    FCM=$(readlink -f $ST/fcmain); LKF=$ST/fcmain.lock; [ -e $FCM/.lts/build.lock ] && LKF=$FCM/.lts/build.lock; W=$ST/fcwant/j_helpercopy0000000000000
+    sudo -u lts touch $W
+    sudo -u lts bash -c "
+      exec 9>$LKF; flock -w 3600 9 || exit 99
+      cd $st && umask 022
+      # only modules prod still lacks (it may have built some meanwhile)
+      while read -r m; do [ -s $FCM/.lake/build/lib/lean/\$m.trace ] && echo \$m; done < /tmp/hc.chunk > /tmp/hc.have
+      tar -cf - --exclude=\"*.trace\" -X <(sed \"s|.*|lib/lean/&.*|; p; s|lib/lean/|ir/|\" /tmp/hc.have) . | tar -C $FCM/.lake/build -xf -
+      find . -name \"*.trace\" | grep -vF -f <(sed \"s|\$|.trace|\" /tmp/hc.have) | tar -cf - -T - | tar -C $FCM/.lake/build -xf -
+      grep -vxF -f /tmp/hc.have /tmp/hc.chunk > /tmp/hc.inst
+      grep ^OMA /tmp/hc.inst | tr / . > /tmp/hc.mods
+      timeout 3000 bwrap --unshare-all --die-with-parent --ro-bind / / --tmpfs /tmp --ro-bind /tmp/hc.mods /tmp/hc.mods --dev /dev --proc /proc --chdir $FCM \
+        env -i PATH=/mnt/oma/elan/bin:/usr/bin:/bin ELAN_HOME=/mnt/oma/elan HOME=/home/lts xargs -a /tmp/hc.mods lake build --no-build > /tmp/hc.verify 2>&1
+      vrc=\$?
+      # modules lake calls out of date: take back the ones this chunk installed (lake rebuilds them on prod)
+      grep -oE \"Building [^ ]+\" /tmp/hc.verify | cut -c10- | tr -d \"«»\" | tr . / | sort -u | grep -xF -f /tmp/hc.inst > /tmp/hc.bad
+      while read -r f; do rm -f $FCM/.lake/build/lib/lean/\$f.trace; done < /tmp/hc.bad
+      echo installed=\$(( \$(wc -l < /tmp/hc.inst) - \$(wc -l < /tmp/hc.bad) )) fc=\$(grep -c ^FormalConjectures/ /tmp/hc.inst) rejected=\$(wc -l < /tmp/hc.bad) skipped_have=\$(wc -l < /tmp/hc.have) verify_rc=\$vrc
+    "
+    rc=$?; sudo rm -f $W; sudo rm -rf $st; echo rc=$rc; tail -3 /tmp/hc.verify')
+  ssh $P 'cat /tmp/hc.bad 2>/dev/null' >> "$S/rejected"
+  log "chunk n=$n staged=$(cat "$S/staged") $(echo "$out" | tr '\n' ' ') $(( $(date +%s) - t0 )) s"
+  [ -n "${ONCE:-}" ] && exit 0
+  sleep "${GAP:-600}"   # each chunk preempts prod's prebuild unit; batch up instead
+done

@@ -1138,7 +1138,8 @@ pub(crate) fn run(shared: Arc<Shared>) {
     // function names for the log lines of given-up checks, read in the background
     lf_core::sym::preload();
     let mut quarantine = quarantine::Table::load(&quarantine::file(&shared.layout), shared.cfg.quarantine_hours, platform::now_ms());
-    let (crash, after, journal_err) = Crash::start_on(Some(&shared.layout.root), shared.cfg.quarantine_hours, shared.cfg.crash_solo_s, platform::now_ms(), shared.machine_memory);
+    let (mut crash, after, journal_err) = Crash::start_on(Some(&shared.layout.root), shared.cfg.quarantine_hours, shared.cfg.crash_solo_s, platform::now_ms(), shared.machine_memory);
+    crash.keep_bytes = !shared.cfg.no_retention;
     for line in after.lines.iter().chain(&journal_err) {
         shared.log(line.clone());
     }

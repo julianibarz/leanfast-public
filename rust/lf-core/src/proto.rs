@@ -232,6 +232,54 @@ pub const RAN_ENV: &str = "LEANFAST_RAN_MS";
 /// the request's identity.
 pub const CHUNKS_ENV: &str = "LEANFAST_CHUNKS";
 
+/// The argument (before the file, among the `-D` options) of a module compile: `lean FILE -o … -i … -c …
+/// --setup … --json`, what `lake build` runs. Its value is the compile's description, JSON (the engine's
+/// `CompileSpec.parse`); the verdict's output is then the envelope of `compile` (the output and the files
+/// written), never kept in the result cache.
+pub const COMPILE_ARG: &str = "-Dleanfast.compile=";
+
+/// A module compile's answer: `MAGIC`, then sections of a u16 name length, the name, a u64 length and the
+/// bytes, all little-endian (the engine's `compileEnvelope`). "stdout" is the output; every other name is
+/// the suffix of a file written (".olean", ".olean.server", ".olean.private", ".ir", ".ir.sig", ".ilean",
+/// ".c"). An answer without `MAGIC` is the output alone (an error before the module was elaborated).
+pub mod compile {
+    pub const MAGIC: &[u8] = b"LFMOD1\n";
+
+    /// The sections of an envelope; `None` if `bytes` is not one, or is cut.
+    pub fn decode(bytes: &[u8]) -> Option<Vec<(String, &[u8])>> {
+        let mut rest = bytes.strip_prefix(MAGIC)?;
+        let mut out = Vec::new();
+        while !rest.is_empty() {
+            let (n, r) = rest.split_first_chunk::<2>()?;
+            let n = u16::from_le_bytes(*n) as usize;
+            let name = std::str::from_utf8(r.get(..n)?).ok()?.to_string();
+            let (l, r) = r[n..].split_first_chunk::<8>()?;
+            let l = usize::try_from(u64::from_le_bytes(*l)).ok()?;
+            out.push((name, r.get(..l)?));
+            rest = &r[l..];
+        }
+        Some(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn decodes_and_rejects_cut() {
+            let mut b = super::MAGIC.to_vec();
+            for (n, d) in [("stdout", &b"hi\n"[..]), (".olean", &[0u8, 1, 2][..])] {
+                b.extend((n.len() as u16).to_le_bytes());
+                b.extend(n.as_bytes());
+                b.extend((d.len() as u64).to_le_bytes());
+                b.extend(d);
+            }
+            let s = super::decode(&b).unwrap();
+            assert_eq!(s, vec![("stdout".to_string(), &b"hi\n"[..]), (".olean".to_string(), &[0u8, 1, 2][..])]);
+            assert!(super::decode(&b[..b.len() - 1]).is_none());
+            assert!(super::decode(b"plain output").is_none());
+        }
+    }
+}
+
 /// The start of the reason of an answer for a file that crashed a server (`killed`, SIGABRT).
 pub const CRASHED_REASON: &str = "killed: crashed the server";
 /// The start of the reason of an answer for a check that stalled (70), and the words of the answer for a

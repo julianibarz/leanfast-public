@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# stub leanfast client / stock lean: simulates compile errors, the statement guard and the axiom audit (plain output)
+import json, os, re, sys, time
+f = sys.argv[-1]
+open("/tmp/ltsh/lean.log", "a").write("lean " + " ".join(sys.argv[1:]) + "\n")
+seen = open("/tmp/ltsh/lean.seen").read().split("\n") if os.path.exists("/tmp/ltsh/lean.seen") else []
+p = "cache" if f in seen else "lean"
+open("/tmp/ltsh/lean.seen", "a").write(f + "\n")
+src = open(f, encoding="utf-8", errors="surrogateescape").read()
+open("/tmp/ltsh/last.lean", "w", encoding="utf-8", errors="surrogateescape").write(src)
+if "LEANSLOW" in src: time.sleep(200)
+# LEANPROBE: what this Lean run sees of main after 6 s (snap.sh flips main meanwhile)
+if "LEANPROBE" in src:
+    time.sleep(6)
+    lp = os.environ.get("LEAN_PATH", "").split(":")[0]
+    ls = lambda d: sorted(os.listdir(d)) if os.path.isdir(d) else []
+    open("/tmp/ltsh/lean.probe", "w").write(json.dumps({"cwd": os.getcwd(), "lean_path0": lp,
+        "sources": ls("OMAStatements"), "oleans": ls(os.path.join(lp, "OMAStatements"))}))
+# LEANIMPORTS (r5): wait (lean.waiting says so) until /tmp/ltsh/lean.go exists (60 s at most), then load the imports
+# as Lean does at its start: each imported OMA module's .olean must be in LEAN_PATH's first entry
+missing = []
+if "LEANIMPORTS" in src:
+    open("/tmp/ltsh/lean.waiting", "w").write(f + "\n")
+    for _ in range(600):
+        if os.path.exists("/tmp/ltsh/lean.go"):
+            break
+        time.sleep(0.1)
+    lp = os.environ.get("LEAN_PATH", "").split(":")[0]
+    for m in re.findall(r"^import (OMA\S+)", src, re.M):
+        o = os.path.join(lp, m.replace(".", "/") + ".olean")
+        if not os.path.isfile(o):
+            missing.append("object file %s of module %s does not exist" % (o, m))
+vd = "/var/lib/leanfast/state/store/verdicts/" + time.strftime("%Y-%m-%d", time.gmtime()) + ".jsonl"
+os.makedirs(os.path.dirname(vd), exist_ok=True)
+open(vd, "a").write(json.dumps({"ts": int(time.time() * 1000), "file": f, "path": p}, separators=(",", ":")) + "\n")
+lines = src.split("\n")
+out, err = [], False
+# information messages: positioned "FILE:L:C: text" (default), "FILE:L:C: info: text" (STUBINFO) or bare (STUBBARE)
+def info(ln, text):
+    if "STUBBARE" in src: out.append(text)
+    elif "STUBINFO" in src: out.append("%s:%d:0: info: %s" % (f, ln, text))
+    else: out.append("%s:%d:0: %s" % (f, ln, text))
+def error(ln, text):
+    global err; err = True; out.append("%s:%d:0: error: %s" % (f, ln, text))
+for t in missing: error(1, t)
+FORGED = "'OMA.solution' does not depend on any axioms"
+if "FORGE_BEFORE" in src: out.append(FORGED)
+if "FORGE_NONCE" in src:
+    out.append("OMA_AUDIT_" + "0" * 32); out.append(FORGED)
+for i, l in enumerate(lines, 1):
+    if "LEANERR" in l: error(i, "nope")
+if "SORRY" in src: out.append("%s:2:8: warning: declaration uses 'sorry'" % f)
+for i, l in enumerate(lines, 1):
+    if l.startswith("example :") and "GUARDFAIL" in src: error(i, "type mismatch")
+    m = re.match(r'#print "(OMA_AUDIT_[0-9a-f]+)"$', l)
+    if m:
+        if "MARKPREFIX" in src: out.append("info: " + m.group(1))
+        else: info(i, m.group(1))
+        if "FORGE_AFTER" in src: out.append(FORGED)
+        if "EXTRA_AFTER" in src: out.append("something else")
+        if "WARN_AFTER" in src: out.append("%s:%d:0: warning: a linter says hi" % (f, i + 1))
+    m = re.match(r"#(print axioms|oma_axioms) _root_\.(\S+)", l)
+    if m:
+        if m.group(1) == "oma_axioms" and "omaCollect" not in src: error(i, "unknown command #oma_axioms"); continue
+        if "NOTHM" in src: error(i, "unknown constant '%s'" % m.group(2)); continue
+        if "SWALLOW" in src: continue
+        name = "'" + m.group(2) + "'"
+        if "SORRY" in src: info(i, name + " depends on axioms: [propext, sorryAx]")
+        elif "AXNONE" in src: info(i, name + " does not depend on any axioms")
+        elif "AXLONG" in src: info(i, name + " depends on axioms: [propext,\n  Classical.choice,\n  Quot.sound]")
+        elif "AXCUSTOM" in src: info(i, name + " depends on axioms: [Classical.choice, OMA.myAxiom]")
+        # AXMANY: a forbidden-axiom list over 128 KB (wrapped over lines, as Lean prints a long list)
+        elif "AXMANY" in src: info(i, name + " depends on axioms: [" + ",\n  ".join("OMA.ax%05d" % k for k in range(12000)) + "]")
+        # AXHUGE (r5): 300000 forbidden axioms (~5 MB: over the gateway's 4 MiB output limit without the caps)
+        elif "AXHUGE" in src: info(i, name + " depends on axioms: [" + ",\n  ".join("OMA.ax%06d" % k for k in range(300000)) + "]")
+        else: info(i, name + " depends on axioms: [propext, Classical.choice, Quot.sound]")
+# WARN_END: a linter warning after everything (after the report)
+if "WARN_END" in src: out.append("%s:%d:0: warning: unused variable" % (f, len(lines)))
+# LEANBIG: 100 errors of ~3 KB in the body (Lean's output over 128 KB, one jq argument's limit)
+if "LEANBIG" in src:
+    for k in range(100): error(2, "type mismatch %d: " % k + "x" * 3000)
+data = "\n".join(out).encode("utf-8", "surrogateescape")
+# LEANBYTES: a NUL and invalid UTF-8 in an error message
+if "LEANBYTES" in src: error(2, "bytes"); data += b"\n" + f.encode() + b":2:0: error: odd \x00 bytes \xff\xfe here"
+sys.stdout.buffer.write(data + b"\n")
+sys.exit(1 if err else 0)

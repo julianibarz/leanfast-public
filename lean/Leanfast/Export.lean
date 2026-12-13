@@ -75,14 +75,26 @@ def engineCheck (e : Engine) (fileName : String) (contents : ByteArray) (mainMod
       match d.splitOn "=" with
       | n :: v@(_ :: _) => o.insert n.toName (.ofString ("=".intercalate v))
       | _ => o
+    -- a module compile (`-Dleanfast.compile=SPEC`, see `CompileSpec.parse`): the `--setup` options on top,
+    -- as `lean --setup` puts them
+    let compile? ← match userOpts.find? compileOption with
+      | some (.ofString spec) => match CompileSpec.parse spec with
+        | .ok c => pure (some c)
+        | .error why => throw <| IO.userError s!"leanfast: bad module compile request: {why}"
+      | _ => pure none
+    let userOpts := userOpts.erase compileOption
+    let userOpts := match compile?.bind (·.setup?) with
+      | some setup => userOpts.mergeBy (fun _ _ v => v) setup.options.toOptions
+      | none => userOpts
     let r ← e.check fileName contents name cancelTk (some leanPath) (isolated := isolated) (userOpts := userOpts)
+      (compile? := compile?)
     let stats := toJson r.stats
     if let some why := r.internal? then return internal why stats
     match r.decline? with
     | some why =>
       return { out := .empty, code := 0, fallback := true
                stats := ((stats.setObjVal! "declined" why).setObjVal! "retry" "isolated").compress }
-    | none => return { out := r.out.toUTF8, code := r.code, stats := stats.compress, fallback := false }
+    | none => return { out := r.bin?.getD r.out.toUTF8, code := r.code, stats := stats.compress, fallback := false }
   match ← act.toBaseIO with
   | .ok r => return r
   | .error err => return internal s!"exception: {err}"

@@ -1,0 +1,5 @@
+#!/bin/bash
+# stub: sudo -n CMD... -> CMD... ; /usr/bin/systemd-run ... -- CMD -> CMD
+[ "$1" = -n ] && shift
+if [[ $1 == */systemd-run || $1 == systemd-run ]]; then while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; fi
+exec "$@"

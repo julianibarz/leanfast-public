@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+# stub lake for snap.sh: `lake build MOD...` in the cwd workspace, with the parts of Lake 4.33.1's behaviour the
+# snapshots depend on (src/lake/Lake/Build/Module.lean Module.buildLean, Actions.lean compileLeanModule, Common.lean
+# buildAction; see PINNING.md "Lake behaviour this relies on"):
+# - workspace imports are built first; a module is up to date when its trace exists, matches its source and its
+#   imports' .olean (Lake hashes import artifacts), and its .olean exists; a trace this stub did not write ("t", made
+#   by hand or by the plain stub) counts as up to date;
+# - building a module first removes its outputs (clearOutputArtifacts: .olean, .ilean, ...), then writes
+#   ir/<mod>.setup.json in place (IO.FS.writeFile: O_TRUNC, not removed first), then Lean writes the outputs anew,
+#   then the .trace is written in place, last;
+# - Lake runs as lts, not root: an existing file without write permission fails the build with Lake's messages
+#   (the tests run as root, which the kernel would let write): for the setup.json (IO.FS.writeFile), the path on the
+#   line, "permission denied (error code: 13, <path>)"; for the trace, as Lake 4.33.1 prints it (seen on lts-dev-1's
+#   toolchain, r5), "error: permission denied (error code: 13)" and then "  file: <path>";
+# - the trace is JSON of Lake 4.33.1's form (inputs -> deps -> imports lists the module's imports; depHash), r5;
+# - `lake build --no-build MOD...`: exit 3 ("target is out-of-date and needs to be rebuilt") when anything would be
+#   built, else 0 (r5);
+# - imports are read from the header with comments removed (`/- c -/ import X` on one line counts, r5).
+# Test hooks: /tmp/ltsh/lake.hold (exists: wait after writing the setup.json of the module it names, or of the first
+# module built, until it is removed; lake.held says where), lake.nondet
+# (exists: an .olean's bytes differ from build to build), lake.fakedeny (r5: a path; the next run prints Lake's
+# "permission denied" for it and fails, and the file is removed). Every run is logged to /tmp/ltsh/lake.log.
+import hashlib, json, os, random, re, sys, time
+
+H = "/tmp/ltsh"
+open(H + "/lake.log", "a").write("lake " + " ".join(sys.argv[1:]) + "\n")
+args = sys.argv[1:]
+if not args or args[0] != "build":
+    sys.exit("stub lake: build only")
+mods = [a for a in args[1:] if not a.startswith("-")]
+nobuild = "--no-build" in args
+if os.path.exists(H + "/lake.fakedeny"):
+    p = open(H + "/lake.fakedeny").read().strip()
+    os.unlink(H + "/lake.fakedeny")
+    print("error: permission denied (error code: 13, %s)" % p)
+    sys.exit(1)
+LIB, IR = ".lake/build/lib/lean", ".lake/build/ir"
+held = False
+
+
+def rel(m):
+    return m.replace("«", "").replace("»", "").replace(".", "/")
+
+
+def ws_imports(r):
+    out = []
+    try:
+        text = open(r + ".lean", encoding="utf-8").read()
+    except OSError:
+        return out
+    text = re.sub(r"/-.*?-/", " ", text, flags=re.S)
+    for line in text.split("\n"):
+        m = re.match(r"\s*import\s+(.*)$", line)
+        if m:
+            out += [rel(t) for t in m.group(1).split() if os.path.isfile(rel(t) + ".lean")]
+    return out
+
+
+def read(p):
+    try:
+        return open(p, "rb").read()
+    except OSError:
+        return b""
+
+
+def dep(r):
+    h = hashlib.sha256(read(r + ".lean"))
+    for d in ws_imports(r):
+        h.update(read(os.path.join(LIB, d + ".olean")))
+    return "dep:" + h.hexdigest()
+
+
+def up_to_date(r):
+    t, o = os.path.join(LIB, r + ".trace"), os.path.join(LIB, r + ".olean")
+    if not (os.path.isfile(t) and os.path.getsize(t) > 0 and os.path.isfile(o) and os.path.getsize(o) > 0):
+        return False
+    c = read(t).decode()
+    if c.startswith("{"):
+        try:
+            return json.loads(c)["depHash"] == dep(r)
+        except (ValueError, KeyError):
+            return False
+    return not c.startswith("dep:") or c.strip() == dep(r)
+
+
+def trace(r):
+    """a trace of Lake 4.33.1's form"""
+    imps = [[m + " transitive imports (legacy)", "0"] for m in names(r)] + [[m + ":importAllArts", "0"] for m in names(r)]
+    return json.dumps({"schemaVersion": "2025-09-10", "inputs": [["deps", [["fcm/x:extraDep", "0"],
+                       ["imports", imps if imps else "00000000000006bb"]]], [os.path.abspath(r + ".lean"), "0"]],
+                       "depHash": dep(r)})
+
+
+def names(r):
+    return [d.replace("/", ".") for d in ws_imports(r)]
+
+
+def deny(p):
+    if p.endswith(".trace"):
+        print("error: permission denied (error code: 13)\n  file: %s" % os.path.abspath(p))
+    else:
+        print("error: %s: permission denied (error code: 13, %s)" % (p, os.path.abspath(p)))
+    sys.exit(1)
+
+
+def in_place(p, data):
+    if os.path.exists(p) and not os.stat(p).st_mode & 0o222:
+        deny(p)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as f:
+        f.write(data)
+
+
+def by_rename(p, data):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".tmp", "w") as f:
+        f.write(data)
+    os.replace(p + ".tmp", p)
+
+
+done = set()
+
+
+def build(r):
+    global held
+    if r in done:
+        return
+    done.add(r)
+    for d in ws_imports(r):
+        build(d)
+    if up_to_date(r):
+        return
+    if nobuild:
+        print("error: target is out-of-date and needs to be rebuilt: " + r)
+        sys.exit(3)
+    if not os.path.isfile(r + ".lean") and not r.startswith("FormalConjectures/"):
+        print("error: unknown module " + r)
+        sys.exit(1)
+    for e in (".olean", ".ilean"):
+        try:
+            os.unlink(os.path.join(LIB, r + e))
+        except FileNotFoundError:
+            pass
+    in_place(os.path.join(IR, r + ".setup.json"), '{"name": "%s"}' % r)
+    want = read(H + "/lake.hold").decode().strip()   # (a module name: hold at that one; empty: at the first)
+    if os.path.exists(H + "/lake.hold") and not held and (not want or rel(want) == r):
+        held = True
+        open(H + "/lake.held", "w").write(os.getcwd() + " " + r + "\n")
+        while os.path.exists(H + "/lake.hold"):
+            time.sleep(0.1)
+    nonce = " %d" % random.getrandbits(48) if os.path.exists(H + "/lake.nondet") else ""
+    by_rename(os.path.join(LIB, r + ".olean"), "o " + r + nonce)
+    by_rename(os.path.join(LIB, r + ".ilean"), "i " + r)
+    in_place(os.path.join(LIB, r + ".trace"), trace(r))
+    print("Built " + r.replace("/", "."))
+
+
+for m in mods:
+    build(rel(m))

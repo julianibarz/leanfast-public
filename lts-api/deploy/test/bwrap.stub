@@ -1,0 +1,8 @@
+#!/bin/bash
+while [ $# -gt 0 ]; do case $1 in
+  --unshare-all|--die-with-parent|--new-session) shift;;
+  --ro-bind|--bind) shift 3;;
+  --tmpfs|--dev|--proc) shift 2;;
+  --chdir) cd "$2" || exit 1; shift 2;;
+  *) break;; esac; done
+exec "$@"

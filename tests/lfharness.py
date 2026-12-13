@@ -9,8 +9,10 @@ TRUTH = os.environ.get("LF_TRUTH", "/tmp/lf-truth")
 STOCK_TIMEOUT = float(os.environ.get("LF_STOCK_TIMEOUT", "120"))
 MAX_RSS_MB = int(os.environ.get("LF_MAX_RSS_MB", "3000"))
 MARK = b"\x1eLF "
-# One-line warnings that a library gives once per file from whichever command's linter task runs first: stock
-# itself puts them at different commands from run to run. One text per line in LF_MOVABLE_WARNINGS.
+# Warnings that a library gives once per file from whichever command's linter task runs first: stock itself
+# puts them at different commands from run to run. One text (the start of the message) per line in
+# LF_MOVABLE_WARNINGS. A text written `?TEXT` may also be absent or repeated on one side: FC's moduleDocstring
+# linter checks and inserts into a process-global set in two steps, so stock gives it 0, 1 or 2 times.
 MOVABLE = [t for t in os.environ.get("LF_MOVABLE_WARNINGS", "").split("\n") if t.strip()]
 
 
@@ -234,7 +236,8 @@ def run_one(eng, path, cwd=None, timeout=None, exp=None, **extra):
     timeout   the engine did not answer
     skip      stock itself timed out or crashed
     unstable  they differ, and so do two runs of stock
-    moved     they differ only in the command at which a once-per-file warning (MOVABLE) is given
+    moved     they differ only in the command at which a once-per-file warning (MOVABLE) is given (or, for a
+              `?TEXT`, in whether it is given at all)
     """
     exp_is_file = exp is None
     if exp is None:
@@ -298,10 +301,29 @@ def run_many(eng, paths, cwd=None):
     return list(zip(recs, exps, gots))
 
 
+HEADER = re.compile(r"^[^\n]*?:\d+:\d+: (?:error|warning|info|information)(?:\([^)\n]*\))?: ", re.M)
+
+
+def _drop_messages(out, text):
+    """`out` without the messages (header line through the line before the next message header) that are a
+    warning starting with `text`, and how many there were."""
+    starts = [m.start() for m in HEADER.finditer(out)] + [len(out)]
+    keep, n = [out[:starts[0]]], 0
+    for i, j in zip(starts, starts[1:]):
+        msg = out[i:j]
+        first = msg.split("\n", 1)[0]
+        if re.search(r":\d+:\d+: warning: " + re.escape(text), first):
+            n += 1
+        else:
+            keep.append(msg)
+    return "".join(keep), n
+
+
 def same_but_position(a, b, texts=None):
-    """Whether two outputs are equal once the lines `FILE:LINE:COL: warning: TEXT` for the given texts are
-    taken out, with the same number of such lines for every text in both. Nothing else is tolerated: a
-    missing or doubled warning is a difference."""
+    """Whether two outputs are equal once the messages `FILE:LINE:COL: warning: TEXT...` (with their following
+    lines) for the given texts are taken out, with the same number of such messages for every text in both;
+    for a text written `?TEXT` the numbers may differ (absent or repeated on one side). Nothing else is
+    tolerated."""
     texts = MOVABLE if texts is None else texts
     if not texts:
         return False
@@ -309,9 +331,8 @@ def same_but_position(a, b, texts=None):
     for out in (a, b):
         n = []
         for t in texts:
-            pat = re.compile(r"^[^\n]*:\d+:\d+: warning: " + re.escape(t) + r"\n", re.M)
-            n.append(len(pat.findall(out)))
-            out = pat.sub("", out)
+            out, k = _drop_messages(out, t[1:] if t.startswith("?") else t)
+            n.append(None if t.startswith("?") else k)
         rests.append(out); counts.append(n)
     return rests[0] == rests[1] and counts[0] == counts[1]
 

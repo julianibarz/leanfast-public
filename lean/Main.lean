@@ -58,8 +58,23 @@ def answer (e : Engine) (j : Json) : IO (List (String × Json)) := do
         probe.set (some (← e.checkMemory cancelTk))
     let leanPath? := (j.getObjValAs? String "leanPath").toOption.map System.SearchPath.parse
     let isolated := (j.getObjValAs? Bool "isolated").toOption.getD false
+    -- a module compile (tests): `compile` is a `CompileSpec` as JSON, `mainModule` the module name, `binOut`
+    -- where the answer's envelope goes (`compileEnvelope`)
+    let compile? ← match j.getObjValAs? String "compile" with
+      | .ok spec => match CompileSpec.parse spec with
+        | .ok c => pure (some c)
+        | .error why => throw <| IO.userError why
+      | .error _ => pure none
+    let mainModule := match j.getObjValAs? String "mainModule" with
+      | .ok m => m.toName
+      | .error _ => mainModule
+    let userOpts := match compile?.bind (·.setup?) with
+      | some setup => ({} : Options).mergeBy (fun _ _ v => v) setup.options.toOptions
+      | none => {}
     let r ← e.check name contents (mainModule := mainModule) (cancelTk := cancelTk) (leanPath? := leanPath?)
-      (isolated := isolated)
+      (isolated := isolated) (userOpts := userOpts) (compile? := compile?)
+    if let (some bin, .ok path) := (r.bin?, j.getObjValAs? String "binOut") then
+      IO.FS.writeBinFile path bin
     let probed : List (String × Json) := match ← probe.get with
       | some bytes => [("probe", bytes)]
       | none => []

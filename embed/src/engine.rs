@@ -139,7 +139,7 @@ struct Job {
     /// `CheckRequest::options` joined by NUL.
     options: Vec<u8>,
     cwd: Option<CString>,
-    tk: LeanRef,
+    tk: Tk,
     slot: Arc<Slot>,
     id: u64,
     /// `CHECK_ISOLATED`: no separate header pass, and never stopped by force (the import runs inside it).
@@ -267,6 +267,180 @@ pub extern "C" fn lf_check_cancelled(id: u64) -> u8 {
     (id != 0 && CANCELLED_IDS.iter().any(|k| k.load(SeqCst) == key)) as u8
 }
 
+/// A check's Lean cancel token (`IO.CancelToken`, which holds a promise). Setting it, and letting go
+/// of its last reference (freeing an unresolved promise resolves it), resolves the promise, and
+/// the runtime then runs every synchronous continuation waiting on it right there, one inside the
+/// other (lr-tasks `publish` -> `execute(Mode::Sync)`): Lean code, as deep as the chain goes. The
+/// threads that do either are mostly not Lean's: the server's scheduler (`CancelToken::cancel` on a
+/// timeout, a memory cut, a stall) and its check workers, on Rust's 2 MiB stacks, never registered
+/// with Lean (no `check_stack` bounds). That is how lf-sched overflowed its stack on lts-check-1
+/// (2026-12-06 17:32Z). So both happen on one thread of the engine's own (`Chores`), with a large
+/// stack and registered with Lean; the caller only queues them.
+pub(crate) struct Tk(std::mem::ManuallyDrop<LeanRef>);
+
+impl Tk {
+    fn new() -> Tk {
+        Tk(std::mem::ManuallyDrop::new(LeanRef(unsafe { sys::lf_shim_cancel_new() })))
+    }
+
+    fn ptr(&self) -> *mut LeanObject {
+        self.0.ptr()
+    }
+
+    /// Sets the token on the chores thread, then marks the check cancelled for the engine's Lean code
+    /// (`note_cancelled`: after the token, see `check_mode`) and wakes its waiter.
+    fn set_then_wake(self, slot: Arc<Slot>) {
+        let tk = self.into_ref();
+        match chores() {
+            Some(c) => c.push(Chore::Cancel { tk, slot }),
+            None => Chore::Cancel { tk, slot }.run(),
+        }
+    }
+
+    fn into_ref(self) -> LeanRef {
+        let mut me = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `me` is never dropped, so the reference is taken out exactly once.
+        unsafe { std::mem::ManuallyDrop::take(&mut me.0) }
+    }
+}
+
+impl Clone for Tk {
+    fn clone(&self) -> Tk {
+        Tk(std::mem::ManuallyDrop::new((*self.0).clone()))
+    }
+}
+
+impl Drop for Tk {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here.
+        let r = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
+        match chores() {
+            Some(c) if !ON_CHORES.with(|o| o.get()) => c.push(Chore::Release(r)),
+            _ => drop(r),
+        }
+    }
+}
+
+enum Chore {
+    Cancel { tk: LeanRef, slot: Arc<Slot> },
+    Release(LeanRef),
+}
+
+impl Chore {
+    fn run(self) {
+        match self {
+            Chore::Cancel { tk, slot } => {
+                unsafe { sys::lf_shim_cancel_set(tk.ptr()) };
+                note_cancelled(slot.id);
+                slot.waiter.unpark();
+                drop(tk);
+            }
+            Chore::Release(r) => drop(r),
+        }
+    }
+}
+
+/// The thread that sets and lets go of cancel tokens (`Tk`). One thread, fed lock-free.
+pub(crate) struct Chores {
+    inbox: lf_core::sync::Inbox<Chore>,
+    epoch: Instant,
+    /// Nanoseconds since `epoch` + 1 at which the chore that runs now started; 0 = idle.
+    busy_since: AtomicU64,
+    queued: AtomicU64,
+    done: AtomicU64,
+    /// Chores that took longer than `CHORE_SLOW` (each also logged).
+    slow: AtomicU64,
+    longest_ns: AtomicU64,
+}
+
+/// Reserved address space only: what the synchronous continuations of a token use, touched only as
+/// deep as they go. Lean's own bound (`check_stack`) is the runtime's thread stack (`lf_shim_start`).
+const CHORES_STACK: usize = 256 << 20;
+const CHORE_SLOW: Duration = Duration::from_secs(1);
+
+static CHORES: std::sync::OnceLock<Arc<Chores>> = std::sync::OnceLock::new();
+
+thread_local! {
+    static ON_CHORES: Cell<bool> = const { Cell::new(false) };
+}
+
+fn chores() -> Option<&'static Arc<Chores>> {
+    CHORES.get()
+}
+
+impl Chores {
+    /// Starts the thread once per process (later calls return the running one).
+    fn start(stack: usize) -> Result<&'static Arc<Chores>, String> {
+        if let Some(c) = CHORES.get() {
+            return Ok(c);
+        }
+        let me = Arc::new(Chores {
+            inbox: lf_core::sync::Inbox::new(),
+            epoch: Instant::now(),
+            busy_since: AtomicU64::new(0),
+            queued: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            slow: AtomicU64::new(0),
+            longest_ns: AtomicU64::new(0),
+        });
+        let c = me.clone();
+        std::thread::Builder::new()
+            .name("lean-cancel".into())
+            .stack_size(stack.max(CHORES_STACK))
+            .spawn(move || {
+                unsafe { sys::lf_shim_thread_enter() };
+                ON_CHORES.with(|o| o.set(true));
+                let mut buf = std::collections::VecDeque::new();
+                loop {
+                    c.inbox.drain(&mut buf);
+                    while let Some(chore) = buf.pop_front() {
+                        let t0 = Instant::now();
+                        c.busy_since.store(ns(t0.duration_since(c.epoch)) + 1, SeqCst);
+                        let what = match &chore {
+                            Chore::Cancel { slot, .. } => format!("setting the cancel token of check {}", slot.id),
+                            Chore::Release(_) => "letting go of a cancel token".to_string(),
+                        };
+                        chore.run();
+                        let took = t0.elapsed();
+                        c.busy_since.store(0, SeqCst);
+                        c.done.fetch_add(1, SeqCst);
+                        c.longest_ns.fetch_max(ns(took), SeqCst);
+                        if took >= CHORE_SLOW {
+                            c.slow.fetch_add(1, SeqCst);
+                            engine_log(&format!("lean-cancel: {what} took {:.1} s (its synchronous continuations ran on this thread)", took.as_secs_f64()));
+                        }
+                    }
+                    c.inbox.park(None);
+                }
+            })
+            .map_err(|e| format!("cannot start the cancel-token thread: {e}"))?;
+        let _ = CHORES.set(me);
+        Ok(CHORES.get().expect("set above"))
+    }
+
+    fn push(&self, chore: Chore) {
+        self.queued.fetch_add(1, SeqCst);
+        self.inbox.push(chore);
+    }
+
+    fn json(&self) -> String {
+        let busy = self.busy_since.load(SeqCst);
+        let busy_ms = if busy == 0 { 0.0 } else { (ns(self.epoch.elapsed()).saturating_sub(busy - 1)) as f64 / 1e6 };
+        let done = self.done.load(SeqCst);
+        format!(
+            "{{\"queued\":{},\"done\":{done},\"waiting\":{},\"busy_ms\":{busy_ms:.1},\"slow\":{},\"longest_ms\":{:.1}}}",
+            self.queued.load(SeqCst),
+            self.queued.load(SeqCst).saturating_sub(done),
+            self.slow.load(SeqCst),
+            self.longest_ns.load(SeqCst) as f64 / 1e6
+        )
+    }
+}
+
+fn ns(d: Duration) -> u64 {
+    d.as_nanos().min(u64::MAX as u128) as u64
+}
+
 thread_local! {
     /// The check whose header pass this thread runs (0: none). The pass works for no check (what an
     /// import touches is shared), but the index builds it queues are wanted by this check.
@@ -358,7 +532,7 @@ const JMP_WORDS: usize = 32;
 /// A running check as the memory thread sees it.
 struct Watch {
     id: u64,
-    tk: LeanRef,
+    tk: Tk,
     /// The engine's estimate of what the check holds, as of the last round.
     bytes: AtomicU64,
 }
@@ -370,7 +544,7 @@ struct Watch {
 struct Memory {
     watched: Mutex<Vec<Arc<Watch>>>,
     /// Tokens of checks whose thread never leaves the engine.
-    given_up: Mutex<Vec<LeanRef>>,
+    given_up: Mutex<Vec<Tk>>,
     /// Their tags, for the allocator's reclaim once the engine has forgotten them (`crate::reclaim`).
     reclaims: Mutex<Vec<crate::reclaim::Pending>>,
     release: AtomicBool,
@@ -732,6 +906,7 @@ impl EmbeddedEngine {
         install_fault_handler();
         let prober = Prober::start(engine.clone(), stack)?;
         let memory = Memory::start(engine.clone(), stack)?;
+        Chores::start(stack)?;
         let reaper = Reaper::start(prober.clone())?;
         Ok(EmbeddedEngine {
             engine,
@@ -855,20 +1030,20 @@ impl EmbeddedEngine {
             stopped_pc: AtomicUsize::new(0),
         });
         // Lean's token: created here so the callback exists before the check starts.
-        let tk = LeanRef(unsafe { sys::lf_shim_cancel_new() });
+        let tk = Tk::new();
         {
             let tk = tk.clone();
             let slot = slot.clone();
-            // Runs on whichever thread calls `cancel()`: sets Lean's token (a promise and an
-            // atomic flag) and wakes the waiting caller.
+            // Runs on whichever thread calls `cancel()` (the server's scheduler, mostly): records the
+            // time and hands the rest to the engine's cancel-token thread (`Tk`), which sets Lean's
+            // token (a promise and an atomic flag) and then wakes the waiting caller. The grace before
+            // a forced stop counts from `cancel_at`, so a busy token thread cannot delay that.
             // Lean's token first: the patched interpreter (reclaim7, interp-cancel) throws in a running
             // #eval once `lf_check_cancelled` says so, and the engine must then already see the token
             // set, so that the interrupted command's state is not kept as a finished one.
             cancel.on_cancel(move || {
                 let _ = slot.cancel_at.compare_exchange(0, slot.now(), SeqCst, SeqCst);
-                unsafe { sys::lf_shim_cancel_set(tk.ptr()) };
-                note_cancelled(slot.id);
-                slot.waiter.unpark();
+                tk.set_then_wake(slot);
             });
         }
 
@@ -1430,10 +1605,11 @@ impl Engine for EmbeddedEngine {
         let engine = lock(&m.engine_status).clone();
         let engine = engine.trim().strip_prefix('{').and_then(|t| t.strip_suffix('}')).unwrap_or("");
         Some(format!(
-            "{{{}{}{}\"releases\":{},\"states_released_bytes\":{},\"threads_stopped\":{},\"threads_given_up\":{},\"threads_stopped_later\":{},\"threads_ended_later\":{},\"threads_inert\":{},\"threads_went_inert\":{},\"stop_refusals_by_reason\":{:?},\"lean_alloc_parked_threads\":{},\"gmp_park_check\":{},\"mi_purge_delay_ms\":{},\"lr_alloc_give_back\":{},\"lr_alloc_purges\":{},\"lr_alloc_purged_bytes\":{},\"lr_alloc_trims\":{},\"lr_alloc_trimmed_bytes\":{},\"tag_reclaim\":{}}}",
+            "{{{}{}{}{}\"releases\":{},\"states_released_bytes\":{},\"threads_stopped\":{},\"threads_given_up\":{},\"threads_stopped_later\":{},\"threads_ended_later\":{},\"threads_inert\":{},\"threads_went_inert\":{},\"stop_refusals_by_reason\":{:?},\"lean_alloc_parked_threads\":{},\"gmp_park_check\":{},\"mi_purge_delay_ms\":{},\"lr_alloc_give_back\":{},\"lr_alloc_purges\":{},\"lr_alloc_purged_bytes\":{},\"lr_alloc_trims\":{},\"lr_alloc_trimmed_bytes\":{},\"tag_reclaim\":{}}}",
             engine,
             if engine.is_empty() { "" } else { "," },
             crate::rtstats::json().map(|j| format!("\"runtime_tasks\":{j},")).unwrap_or_default(),
+            chores().map(|c| format!("\"cancel_tokens\":{},", c.json())).unwrap_or_default(),
             m.releases.load(SeqCst),
             m.released_bytes.load(SeqCst),
             self.killed.load(SeqCst),

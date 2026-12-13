@@ -1,0 +1,29 @@
+{
+	admin off
+}
+
+{$LTS_HOST} {
+	encode gzip
+	request_body {
+		max_size 32MB
+	}
+	# access log: method, uri, status, duration, size, remote ip. No bodies (Caddy never logs them); headers
+	# (the signature and key id) and TLS details dropped. 7 days kept.
+	log {
+		output file /var/log/caddy/lts-access.log {
+			roll_size 50MiB
+			roll_keep 50
+			roll_keep_for 168h
+		}
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				request>tls delete
+				resp_headers delete
+				user_id delete
+			}
+		}
+	}
+	reverse_proxy 127.0.0.1:8080
+}

@@ -264,3 +264,79 @@ fn checks_in_flight_when_the_watchdog_ended_the_server_before_get_a_bundle_each(
     }
     stop(server);
 }
+
+/// Every file below `dir` (but `skip`) whose bytes contain `marker`.
+fn holding(dir: &Path, skip: &Path, marker: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p == skip {
+            continue;
+        }
+        if p.is_dir() {
+            out.extend(holding(&p, skip, marker));
+        } else if fs::read(&p).is_ok_and(|b| b.windows(marker.len()).any(|w| w == marker)) {
+            out.push(p.display().to_string());
+        }
+    }
+    out
+}
+
+#[test]
+fn without_retention_no_file_bytes_are_left_on_disk() {
+    let mut s = Scratch::new();
+    let bugs = s.dir.join("bugs");
+    s.cfg.bug_dir = Some(bugs.clone());
+    s.cfg.audit_fraction = 1.0;
+    s.cfg.timeout_s = 1.0;
+    s.cfg.cancel_grace_s = 0.2;
+    s.cfg.no_retention = true;
+    s.cfg.apply_no_retention();
+    assert!(s.cfg.spool.is_none() && s.cfg.audit_fraction == 0.0);
+    // what an earlier configuration of the store left (`leanfastd serve` deletes it; the library's
+    // server is started directly here, so only what the server itself writes is tested)
+    let marker = "SECRET_PROOF_TEXT_7f3a";
+    // in flight when the server before was ended by its watchdog: a suspect, which runs alone, and a
+    // solo run used to keep its bytes for a bug bundle (`crashlog::bytes_file`)
+    let suspect_text = format!("-- {marker} suspect\n");
+    let record = |json: String| {
+        let mut b = json.into_bytes();
+        b.resize(leanfastd::crashlog::RECORD - 1, b' ');
+        b.push(b'\n');
+        b
+    };
+    let mut journal =
+        record("{\"pid\":999999,\"state\":\"left\",\"left\":\"watchdog: the canary did not answer\",\"watchdog\":true,\"footprint\":0,\"at_ms\":1}".into());
+    journal.extend(record(format!(
+        "{{\"id\":3,\"hash\":\"{}\",\"file\":\"suspect.lean\",\"start_ms\":1,\"solo\":false,\"solo_ended\":false,\"mem\":0,\"peak\":0,\"thread\":null,\"thread_peak\":0}}",
+        lf_core::identity::Key::of_contents(suspect_text.as_bytes()).hex()
+    )));
+    fs::create_dir_all(&s.cfg.store).unwrap();
+    fs::write(leanfastd::crashlog::journal_file(&s.cfg.store), journal).unwrap();
+    let engine = Arc::new(FakeEngine::default());
+    let server = s.start(engine.clone());
+    let suspect = s.file("suspect.lean", &suspect_text);
+    assert_eq!(s.run(&[&suspect]).code, Some(0));
+    assert_eq!(num(&status(&server), &["crash", "solo_runs"]), 1, "the suspect did not run alone");
+    // accepted, rejected (sampled for the audit without no_retention), timed out (a bundle), cached
+    let ok = s.file("ok.lean", &format!("-- {marker} ok\n"));
+    let bad = s.file("bad.lean", &format!("exit 1\n-- {marker} bad\n"));
+    let slow = s.file("slow.lean", &format!("sleep 60000\n-- {marker} slow\n"));
+    assert_eq!(s.run(&[&ok]).code, Some(0));
+    assert_eq!(s.run(&[&ok]).code, Some(0));
+    assert_eq!(s.run(&[&bad]).code, Some(1));
+    let out = s.run(&[&slow]);
+    assert_eq!(out.code, Some(124), "{out:?}");
+    let id = bug_id(&out.stderr).unwrap_or_else(|| panic!("no bundle: {out:?}"));
+    let b = bundles(&bugs);
+    // the suspect's (the journal's account, no bytes) and the timeout's
+    assert_eq!(b.len(), 2, "{b:?}");
+    let t = &b.iter().find(|(i, _)| *i == id).unwrap_or_else(|| panic!("{id} not in {b:?}")).1;
+    assert_eq!(t.get("saved_as"), Some(&Json::Null));
+    assert!(t.get("content_hash").and_then(Json::as_str).is_some_and(|h| h.len() == 64), "{t:?}");
+    assert!(!bugs.join(&id).join("slow.lean").exists());
+    stop(server);
+    let left = holding(&s.dir, &s.work(), marker.as_bytes());
+    assert!(left.is_empty(), "file bytes left on disk: {left:?}");
+}

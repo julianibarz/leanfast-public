@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# lts-state-rollback (root): back to the legacy, unpinned layout, in which the scripts of origin/lts-want-fix
+# (lts-check, lts-fcsync, lts-prebuild, lts-kill, lts-prebuild-feed, the older lts-helper-copy) run unchanged:
+#   sudo /srv/lts/bin/lts-state-rollback
+# then install the old scripts into /srv/lts/bin (DEPLOY-PROD.md). Quiesce first, as for lts-state-migrate
+# (systemctl stop lts-api lts-fcsync.timer lts-fcsync lts-prebuild-feed.timer lts-prebuild-queued lts-prebuild; no
+# /srv/lts/state/work/j_*). Keep the new lts-prebuild-feed (it sweeps the legacy workspace too, as lts): the old one
+# deletes as root through /srv/lts/fcmain, which then names lts's own dir.
+# It keeps lts's state dir and /srv/lts root's: the old scripts reach everything through root's links at the old paths
+#   /srv/lts/{fcmain,omamain,work,fcwant}          -> state/...   (directories)
+#   /srv/lts/{fcmain.lock,fcsync.lock,prebuild.log,prebuild.skip,prebuild.heavy,prebuild.unit.log} -> state/...
+# (every file the old scripts write directly in /srv/lts; lts-state-migrate makes the same links). With snapshots on:
+#   - the current snapshot (state/fcmain -> snap/<c>) becomes the in-place workspace state/fcmain, writable again
+#     (its files were read-only; they are hardlinks shared with the other snapshots and fcmain.base, which are not used
+#     any more: delete them, see below), without its .lts/ and .oma/;
+#   - snap/ is set aside as snap.off.<time> (no snap/ = legacy mode for the new scripts too);
+#   - state/omamain becomes main's sparse worktree again (tools data statements reductions at the snapshot's commit;
+#     git may fetch blobs: oma.git is blob-less), as the old lts-fcsync made it.
+# Afterwards: rm -rf state/snap.off.* (and state/fcmain.base unless state/fcmain/.lake/packages links into it).
+# Idempotent: a second run (or a run on the legacy state layout) only checks the links. Rolling forward again:
+# lts-state-migrate, then switch snapshots on as PINNING.md says (after deleting snap.off.* and fcmain.base).
+# LTS_ROOT, LTS_USER: tests only.
+set -euo pipefail
+R=${LTS_ROOT:-/srv/lts} U=${LTS_USER:-lts}
+S=$R/state
+say() { echo "lts-state-rollback: $*"; }
+asu() { runuser -u "$U" -- "$@"; }
+[ -d "$S" ] && [ ! -L "$S" ] || { echo "no state dir $S (already legacy, or not migrated): nothing to do" >&2; exit 1; }
+G=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$R/oma.git")
+LINKS=(fcsync.lock fcmain.lock prebuild.log prebuild.skip prebuild.heavy prebuild.unit.log)
+
+if [ -L "$S/fcmain" ]; then
+  # ---- snapshots on: the current snapshot becomes the in-place workspace ----
+  c=$(readlink -f "$S/fcmain")
+  [[ $c =~ ^"$S"/snap/([0-9a-f]{40})$ ]] && [ -e "$c/.lts/ready" ] || { echo "state/fcmain -> $c is not a snapshot: resolve by hand" >&2; exit 1; }
+  commit=${BASH_REMATCH[1]}
+  # (one rename: the workspace keeps its hardlinks, and checks holding it, if any, keep reading it)
+  rm -f "$S/fcmain" "$S/omamain"
+  mv -T "$c" "$S/fcmain"
+  asu find "$S/fcmain" -path "$S/fcmain/.lake/packages" -prune -o -type f ! -perm -u+w -exec chmod u+w {} +
+  rm -rf "$S/fcmain/.lts" "$S/fcmain/.oma"
+  mv -T "$S/snap" "$S/snap.off.$(date +%s)"
+  say "snapshot $commit is the in-place workspace state/fcmain; snap/ set aside"
+fi
+[ -d "$S/fcmain" ] && [ ! -L "$S/fcmain" ] || { echo "no workspace state/fcmain: resolve by hand" >&2; exit 1; }
+rm -f "$S/.fcmain.new" "$S/.omamain.new"
+
+# main's sparse worktree at the workspace's commit (the old lts-fcsync makes one only where nothing is: the root link
+# /srv/lts/omamain is there, so it must exist)
+if [ -L "$S/omamain" ]; then rm -f "$S/omamain"; fi
+if [ ! -e "$S/omamain/.git" ]; then
+  commit=$(cat "$S/fcmain/.oma-main" 2>/dev/null || true)
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || commit=$("${G[@]}" rev-parse refs/heads/main)
+  [ ! -e "$S/omamain" ] || mv -T "$S/omamain" "$S/omamain.old.$(date +%s)"
+  asu "${G[@]}" worktree prune
+  asu "${G[@]}" worktree add -q --detach --no-checkout "$S/omamain" "$commit"
+  asu git -c core.hooksPath=/dev/null -C "$S/omamain" sparse-checkout set tools data statements reductions
+  asu git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$S/omamain" checkout -q -f --detach "$commit"
+  say "state/omamain: main's worktree at $commit"
+fi
+asu mkdir -p "$S/work" "$S/fcwant"; asu chmod 700 "$S/work"
+
+# root's links at the old paths (a file's target is made, lts's, so that it exists)
+for n in "${LINKS[@]}"; do [ -e "$S/$n" ] || [ -L "$S/$n" ] || asu touch "$S/$n"; done
+for n in fcmain omamain work fcwant "${LINKS[@]}"; do
+  if [ -L "$R/$n" ] && [ "$(readlink "$R/$n")" = "state/$n" ]; then continue; fi
+  if [ -e "$R/$n" ] || [ -L "$R/$n" ]; then echo "$R/$n is not a link to state/$n: resolve by hand" >&2; exit 1; fi
+  ln -s "state/$n" "$R/$n"; chown -h root:root "$R/$n"
+done
+say "done: legacy layout in $S ($(cat "$S/fcmain/.oma-main" 2>/dev/null || echo '?')); $(stat -c '%U:%G %a' "$R") $R"

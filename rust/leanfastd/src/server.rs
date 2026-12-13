@@ -1128,7 +1128,9 @@ fn handle_check(shared: &Arc<Shared>, mut msg: CheckMsg, peer: &mut dyn Peer, t0
     // `include_str` reads a file that is in no part of the key: such a file's result is not kept (the
     // engine keys the commands that use it on the file's content)
     let reads_files = req.contents.windows(b"include_str".len()).any(|w| w == b"include_str");
-    let cacheable = deps.cacheable() && !reads_files;
+    // a module compile's answer carries the files it wrote, which the cache does not keep
+    let compile = argv.iter().any(|a| a.starts_with(lf_core::proto::COMPILE_ARG));
+    let cacheable = cfg.result_cache && deps.cacheable() && !reads_files && !compile;
     let deps_label = deps.label();
     let key = Identity {
         contents: &req.contents,

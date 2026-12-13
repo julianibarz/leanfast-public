@@ -43,8 +43,10 @@
 //!   LEANFAST_WAIT_MS     how long to keep sending while no server answers
 //!   LEANFAST_DEBUG       if set, say on stderr why a request is sent again
 //!   LEANFAST_FAILOVER_WAIT_MS, LEANFAST_BUG_DIR   for failover_wait_s and bug_dir
+//!   LEANFAST_NO_RETENTION  1: as the configuration's no_retention (socket only, bundles without the file)
 
 use lf_core::config::Config;
+use lf_core::json::Json;
 use lf_core::engine::join_module_name;
 use lf_core::platform;
 use lf_core::restart;
@@ -148,6 +150,13 @@ fn settings() -> Settings {
     s.failover_wait_ms = number("LEANFAST_FAILOVER_WAIT_MS").unwrap_or(c.failover_wait_ms);
     s.bug_dir = var("LEANFAST_BUG_DIR").map(PathBuf::from).or_else(|| c.bug_dir.clone());
     s.bug_limits = lf_core::bugs::Limits::of(c);
+    // `no_retention` (the configuration's, or LEANFAST_NO_RETENTION=1 for a client without one): the
+    // request never goes through the spool (a file), and a bundle holds the file's hash, not its bytes.
+    if c.no_retention || var("LEANFAST_NO_RETENTION").is_some_and(|v| v != "0" && !v.is_empty()) {
+        s.spool = None;
+        s.transport = "socket".to_string();
+        s.bug_limits.keep_contents = false;
+    }
     s.toolchain_id = c.toolchain_id.clone();
     s.deps_fingerprint = c.deps_fingerprint.clone();
     s
@@ -197,6 +206,24 @@ mod out {
 
     static OUT: Mutex<Option<Out>> = Mutex::new(None);
 
+    /// A module compile's answer is an envelope (`proto::compile`), not output: its parts are held here
+    /// (`capture`) and read whole at the end (`take`).
+    static CAPTURED: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+    pub fn capture() {
+        *CAPTURED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+    }
+
+    /// The answer's output goes to stdout again.
+    pub fn stop_capture() {
+        *CAPTURED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// What was held of the answer.
+    pub fn take() -> Vec<u8> {
+        CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     fn with<T>(f: impl FnOnce(&mut Out) -> T) -> T {
         let mut g = OUT.lock().unwrap_or_else(|e| e.into_inner());
         let o = g.get_or_insert_with(|| Out { written: 0, sum: blake3::Hasher::new(), pos: 0, again: blake3::Hasher::new(), failed: false });
@@ -210,6 +237,9 @@ mod out {
 
     /// A new answer starts: its output is compared with what is written from its first byte.
     pub fn begin() {
+        if let Some(held) = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            held.clear();
+        }
         with(|o| {
             o.pos = 0;
             o.again = blake3::Hasher::new();
@@ -218,6 +248,10 @@ mod out {
 
     /// The next bytes of the answer's output.
     pub fn emit(mut bytes: &[u8]) -> Result<(), String> {
+        if let Some(held) = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            held.extend_from_slice(bytes);
+            return Ok(());
+        }
         with(|o| {
             if o.pos < o.written {
                 let n = (o.written - o.pos).min(bytes.len() as u64) as usize;
@@ -323,11 +357,101 @@ fn main_module(file: &Path, cwd: &Path) -> Result<Option<String>, String> {
     join_module_name(&comps).map(Some).ok_or_else(|| "the module name cannot be written".to_string())
 }
 
+/// What a module compile writes besides the output (`lean FILE -o … -i … -c … --setup … --json`, what
+/// `lake build` runs), and the root `-R` names the module from.
+#[derive(Default)]
+struct Compile {
+    olean: Option<String>,
+    ilean: Option<String>,
+    c: Option<String>,
+    setup: Option<String>,
+    json: bool,
+    root: Option<String>,
+}
+
+impl Compile {
+    /// Whether the command line is a module compile (`-R` alone only names the module).
+    fn any(&self) -> bool {
+        self.olean.is_some() || self.ilean.is_some() || self.c.is_some() || self.setup.is_some() || self.json
+    }
+
+    /// Where the file of a section of the answer goes (`proto::compile`): `lean` derives the `.olean`
+    /// parts' and the IR's names from the `-o` file (`OLeanLevel.adjustFileName`, `withExtension`).
+    fn target(&self, suffix: &str) -> Option<PathBuf> {
+        let o = self.olean.as_deref().map(Path::new);
+        match suffix {
+            ".olean" => o.map(Path::to_path_buf),
+            ".olean.server" | ".olean.private" => o.map(|o| {
+                let mut p = o.as_os_str().to_os_string();
+                p.push(&suffix[6..]);
+                PathBuf::from(p)
+            }),
+            ".ir" | ".ir.sig" => o.map(|o| o.with_extension(&suffix[1..])),
+            ".ilean" => self.ilean.as_deref().map(PathBuf::from),
+            ".c" => self.c.as_deref().map(PathBuf::from),
+            _ => None,
+        }
+    }
+}
+
+/// The components of a Lean name as `Name.toString` writes it (`«…»` around a component that needs it).
+fn name_components(s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for ch in s.chars() {
+        match ch {
+            '«' if !quoted && cur.is_empty() => quoted = true,
+            '»' if quoted => quoted = false,
+            '.' if !quoted => out.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    out.push(cur);
+    (!quoted && out.iter().all(|c| !c.is_empty())).then_some(out)
+}
+
+/// The `--setup` file: its JSON and the main module it names (in `CheckRequest::main_module`'s form).
+/// Served only when the engine builds the same import as `lean` would: no plugins or libraries to load,
+/// no imports in place of the header's, and every imported module's `.olean` the one `LEAN_PATH` finds.
+fn read_setup(file: &str, lean_path: Option<&str>) -> Result<(Json, String), Unsent> {
+    let not = |why: String| Unsent::NotServed(format!("--setup {file}: {why}"));
+    let text = fs::read_to_string(file).map_err(|e| not(e.to_string()))?;
+    let j = Json::parse(&text).map_err(not)?;
+    for k in ["plugins", "dynlibs"] {
+        if j.get(k).and_then(Json::as_arr).is_some_and(|a| !a.is_empty()) {
+            return Err(not(format!("{k} are not supported")));
+        }
+    }
+    if j.get("imports").is_some_and(|v| !matches!(v, Json::Null)) {
+        return Err(not("imports in place of the header's are not supported".into()));
+    }
+    let name = j.get("name").and_then(Json::as_str).ok_or_else(|| not("no module name".into()))?;
+    let comps = name_components(name).ok_or_else(|| not(format!("the module name {name} cannot be read")))?;
+    let comps: Vec<&str> = comps.iter().map(String::as_str).collect();
+    let main = join_module_name(&comps).ok_or_else(|| not(format!("the module name {name} cannot be written")))?;
+    let dirs: Vec<&str> = lean_path.unwrap_or("").split(':').filter(|d| !d.is_empty()).collect();
+    if let Some(arts) = j.get("importArts") {
+        for (m, a) in arts.members() {
+            let olean = a.as_arr().and_then(|a| a.first()).and_then(Json::as_arr).and_then(|a| a.first()).and_then(Json::as_str);
+            let rel = name_components(m).map(|c| c.join("/") + ".olean");
+            let found = rel.and_then(|rel| dirs.iter().map(|d| Path::new(d).join(&rel)).find(|p| p.exists()));
+            match (olean, found) {
+                (Some(o), Some(f)) if Path::new(o) == f => {}
+                _ => return Err(not(format!("the .olean of {m} is not the one LEAN_PATH finds"))),
+            }
+        }
+    }
+    Ok((j, main))
+}
+
 /// Why a request could not be made: a file that stock Lean cannot read either (its message, exit 1, no
 /// bug), or something of our own (70).
 enum Unsent {
     AsStock(String),
     Internal(String),
+    /// Not served (64), with the reason.
+    NotServed(String),
 }
 
 impl From<&str> for Unsent {
@@ -358,7 +482,7 @@ fn stock_read_error(file: &str, e: &io::Error) -> Option<String> {
     })
 }
 
-fn request_msg(arg: &OsStr, options: &[String]) -> Result<CheckMsg, Unsent> {
+fn request_msg(arg: &OsStr, options: &[String], compile: &Compile) -> Result<CheckMsg, Unsent> {
     let file = arg.to_str().ok_or("the file name is not UTF-8")?;
     let contents = fs::read(file).map_err(|e| match stock_read_error(file, &e) {
         Some(m) => Unsent::AsStock(m),
@@ -375,9 +499,24 @@ fn request_msg(arg: &OsStr, options: &[String]) -> Result<CheckMsg, Unsent> {
         }
     }
     env.sort();
-    let main_module = main_module(Path::new(file), &cwd)?;
+    let lean_path = env.iter().find(|(k, _)| k == "LEAN_PATH").map(|(_, v)| v.as_str());
+    let setup = compile.setup.as_deref().map(|f| read_setup(f, lean_path)).transpose()?;
+    let main_module = match (&setup, &compile.root) {
+        (Some((_, name)), _) => Some(name.clone()),
+        (None, Some(root)) => main_module(Path::new(file), Path::new(root))?,
+        (None, None) => main_module(Path::new(file), &cwd)?,
+    };
     // `-DNAME=VALUE` per option, in order, then the file
     let mut argv: Vec<String> = options.iter().map(|o| format!("-D{o}")).collect();
+    if compile.any() {
+        let spec = Json::obj()
+            .with("o", compile.olean.is_some())
+            .with("i", compile.ilean.is_some())
+            .with("c", compile.c.is_some())
+            .with("json", compile.json)
+            .with("setup", setup.map(|(j, _)| j).unwrap_or(Json::Null));
+        argv.push(format!("{}{spec}", proto::COMPILE_ARG));
+    }
     argv.push(file.to_string());
     Ok(CheckMsg { argv, cwd: cwd_str.to_string(), env, main_module, contents })
 }
@@ -792,14 +931,15 @@ fn hand_over(from: &Settings, to: &Settings, msg: &CheckMsg, file: &str, code: i
     }
 }
 
-fn ask_server(s: &Settings, arg: &OsStr, options: &[String]) -> (i32, Vec<u8>) {
+fn ask_server(s: &Settings, arg: &OsStr, options: &[String], compile: &Compile) -> (i32, Vec<u8>) {
     let file = arg.to_string_lossy().into_owned();
-    let msg = match request_msg(arg, options) {
+    let msg = match request_msg(arg, options, compile) {
         Ok(m) => m,
         Err(Unsent::AsStock(text)) => {
             eprintln!("{text}");
             end(1);
         }
+        Err(Unsent::NotServed(why)) => no_verdict(EX_USAGE, &format!("not served: {why}")),
         Err(Unsent::Internal(why)) => {
             let reason = internal(&why);
             let bug = file_bug(s, None, &file, EX_SOFTWARE, &reason);
@@ -892,7 +1032,7 @@ enum Usage {
     AsStock(String),
 }
 
-fn file_argument(args: &[OsString]) -> Result<(&OsString, Vec<String>), Usage> {
+fn file_argument(args: &[OsString]) -> Result<(&OsString, Vec<String>, Compile), Usage> {
     // As stock's: digits only, any length.
     let number = |v: &[u8]| !v.is_empty() && v.iter().all(u8::is_ascii_digit);
     // Stock names the short option, whichever spelling was used.
@@ -909,10 +1049,36 @@ fn file_argument(args: &[OsString]) -> Result<(&OsString, Vec<String>), Usage> {
             _ => Err(not_served(format!("the option -D {o} is not NAME=VALUE"))),
         }
     };
+    let mut compile = Compile::default();
+    // the file options of a module compile, as stock's getopt takes them: `-o F`, `-oF`, `--o=F`, and the
+    // same for -i, -c, -R/--root and --setup
+    let file_opts: [(&[u8], &[u8]); 5] = [(b"-o", b"--o"), (b"-i", b"--i"), (b"-c", b"--c"), (b"-R", b"--root"), (b"", b"--setup")];
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_encoded_bytes();
-        if a == b"-D" {
+        let mut value: Option<(usize, OsString)> = None;
+        for (k, (short, long)) in file_opts.iter().enumerate() {
+            let v = if (!short.is_empty() && a == *short) || a == *long {
+                i += 1;
+                Some(args.get(i).cloned().ok_or_else(|| not_served(format!("{} needs a value", String::from_utf8_lossy(a))))?)
+            } else if let Some(v) = a.strip_prefix(*long).and_then(|r| r.strip_prefix(b"=")) {
+                Some(OsString::from(String::from_utf8_lossy(v).into_owned()))
+            } else if !short.is_empty() && a.len() > 2 && a.starts_with(short) {
+                Some(OsString::from(String::from_utf8_lossy(&a[2..]).into_owned()))
+            } else {
+                None
+            };
+            if let Some(v) = v {
+                value = Some((k, v));
+                break;
+            }
+        }
+        if let Some((k, v)) = value {
+            let v = v.into_string().map_err(|_| not_served("a file option that is not UTF-8".into()))?;
+            *[&mut compile.olean, &mut compile.ilean, &mut compile.c, &mut compile.root, &mut compile.setup][k] = Some(v);
+        } else if a == b"--json" {
+            compile.json = true;
+        } else if a == b"-D" {
             match args.get(i + 1) {
                 Some(v) => options.push(option(v)?),
                 None => return Err(not_served("-D needs a value".into())),
@@ -938,14 +1104,14 @@ fn file_argument(args: &[OsString]) -> Result<(&OsString, Vec<String>), Usage> {
         }
         i += 1;
     }
-    Ok((file.ok_or_else(|| not_served("no file".into()))?, options))
+    Ok((file.ok_or_else(|| not_served("no file".into()))?, options, compile))
 }
 
-const SERVED_OPTIONS: &str = ", with at most -D NAME=VALUE, -DNAME=VALUE, -j N, -jN, --threads N, --threads=N, -M N, -MN, --memory N or --memory=N";
+const SERVED_OPTIONS: &str = ", with at most -D NAME=VALUE, -DNAME=VALUE, -j N, -jN, --threads N, --threads=N, -M N, -MN, --memory N or --memory=N, and a module compile's -o, -i, -c, -R/--root, --setup and --json";
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let (file, options) = file_argument(&args).unwrap_or_else(|u| match u {
+    let (file, options, compile) = file_argument(&args).unwrap_or_else(|u| match u {
         // The thread count does not change Lean's answer, so the server checks with its own.
         Usage::NotServed(why) => no_verdict(EX_USAGE, &format!("not served: {why}; only `lean FILE` is served{SERVED_OPTIONS}")),
         Usage::AsStock(text) => {
@@ -954,10 +1120,51 @@ fn main() {
         }
     });
     let s = settings();
+    if compile.any() {
+        out::capture();
+    }
     // the rest of the output (all of it, unless it came in parts)
-    let (code, stdout) = ask_server(&s, file, &options);
+    let (code, stdout) = ask_server(&s, file, &options, &compile);
+    if compile.any() {
+        let mut answer = out::take();
+        answer.extend_from_slice(&stdout);
+        let output = match proto::compile::decode(&answer) {
+            Some(sections) => {
+                let mut output: &[u8] = &[];
+                for (name, data) in sections {
+                    if name == "stdout" {
+                        output = data;
+                    } else if let Err(why) = write_compiled(&compile, &name, data) {
+                        no_verdict(EX_SOFTWARE, &internal(&why));
+                    }
+                }
+                output.to_vec()
+            }
+            None if answer.starts_with(proto::compile::MAGIC) => no_verdict(EX_SOFTWARE, &internal("the answer of the module compile is cut")),
+            None => answer,
+        };
+        out::stop_capture();
+        if let Err(why) = out::emit(&output).and_then(|()| out::finish()) {
+            no_verdict(EX_SOFTWARE, &internal(&why));
+        }
+        end(code);
+    }
     if let Err(why) = out::emit(&stdout).and_then(|()| out::finish()) {
         no_verdict(EX_SOFTWARE, &internal(&why));
     }
     end(code);
+}
+
+/// Writes a file of a module compile's answer where the command line says, whole or not at all.
+fn write_compiled(compile: &Compile, suffix: &str, data: &[u8]) -> Result<(), String> {
+    let path = compile.target(suffix).ok_or_else(|| format!("the answer has a {suffix} file that the command line does not ask for"))?;
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(format!(".leanfast-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let done = fs::write(&tmp, data).and_then(|()| fs::rename(&tmp, &path));
+    if let Err(e) = done {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
+    Ok(())
 }

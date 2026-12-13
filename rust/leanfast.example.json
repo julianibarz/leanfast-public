@@ -190,6 +190,20 @@
   // At most "bug_max_per_hour" new bundles an hour and "bug_max_mb" in all; bytes filed before are
   // only counted.
   "bug_dir": null,
+
+  // No submitted source text kept on disk (a site that promised to keep only hash, verdict and log):
+  // the result cache still maps identity -> verdict + output; the engine's command states and tactic
+  // results stay in memory; bug bundles name the file and its hash, not its bytes; no audit sampling;
+  // no spool (the client uses the socket only); no core dumps; at start leanfastd deletes
+  // STORE/commands, STORE/audit, STORE/pipe-scratch and STORE/crash left by an earlier configuration.
+  // Clients without this file: LEANFAST_NO_RETENTION=1.
+  "no_retention": false,
+  // With no_retention: keep core dumps anyway (only while chasing a crash; a core holds files in flight).
+  "no_retention_keep_cores": false,
+  // false: no answer is looked up in or written to STORE/objects (every request is checked), for hosts
+  // where the checked code runs as the server's user and could plant a verdict there. With such a host,
+  // also start the server with `leanfastd serve --require-read-only-config` from a unit it cannot change.
+  "result_cache": true,
   "bug_max_per_hour": 20,
   "bug_max_mb": 200,
 

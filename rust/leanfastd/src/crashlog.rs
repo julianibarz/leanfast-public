@@ -685,6 +685,9 @@ pub struct Crash {
     pub suspects: Suspects,
     suspects_path: Option<PathBuf>,
     root: Option<PathBuf>,
+    /// Whether a solo run's bytes are kept for the bug bundle (`bytes_file`). Off under `no_retention`:
+    /// the journal still names the file and its hash.
+    pub keep_bytes: bool,
     /// The suspect that runs alone and since when; `None` once it has ended or run `solo_limit`.
     solo: Option<(u64, Instant)>,
     solo_limit: Duration,
@@ -716,7 +719,7 @@ impl Crash {
             suspects.map.clear();
         }
         let solo_limit = Duration::from_secs_f64(if solo_s.is_finite() && solo_s > 0.0 { solo_s } else { 0.0 });
-        let c = Crash { journal, suspects, suspects_path, root: root.map(Path::to_path_buf), solo: None, solo_limit, cleared: 0, solo_runs: 0, solo_ended: 0 };
+        let c = Crash { journal, suspects, suspects_path, root: root.map(Path::to_path_buf), keep_bytes: true, solo: None, solo_limit, cleared: 0, solo_runs: 0, solo_ended: 0 };
         if verdict.changed {
             c.save_suspects();
         }
@@ -762,7 +765,7 @@ impl Crash {
         let solo = self.solo_id() == Some(id);
         let hash = Key::of_contents(contents);
         // the culprit's bytes for the bug bundle the next server files (`bytes_file`)
-        if let (true, Some(root)) = (solo || mem_solo, &self.root) {
+        if let (true, Some(root)) = (self.keep_bytes && (solo || mem_solo), &self.root) {
             let path = bytes_file(root, &hash);
             if !path.exists() {
                 let _ = fs::create_dir_all(path.parent().unwrap());
@@ -1116,6 +1119,19 @@ mod tests {
         c.begin(2, b"b", "b.lean", false);
         assert!(c.tick(t + Duration::from_secs(5)).is_some() && !c.solo_blocks());
         assert!(c.journal.entry(2).unwrap().solo_ended);
+    }
+
+    #[test]
+    fn without_kept_bytes_a_solo_run_leaves_only_its_hash_in_the_journal() {
+        let d = tmp("nobytes");
+        let (mut c, _, _) = Crash::start(Some(&d), 24.0, 0.001, 1);
+        c.keep_bytes = false;
+        c.begin_solo(1, Instant::now());
+        c.begin(1, b"secret a", "a.lean", false);
+        c.begin(2, b"secret b", "b.lean", true);
+        assert!(!bytes_file(&d, &Key::of_contents(b"secret a")).exists() && !d.join("crash").exists());
+        assert_eq!(c.journal.entry(1).unwrap().hash, Key::of_contents(b"secret a"));
+        assert!(c.journal.entry(2).unwrap().mem_solo);
     }
 
     #[test]

@@ -18,7 +18,7 @@
 #   LF_NATIVE         default 0 here: code for any x86-64 processor, not only the build machine's
 #   LF_STATIC_LEAN=1  link Lean's archives into bin/leanfastd, with a patched runtime in place of
 #                     libleanrt.a: LF_LEANRT_DIR=DIR, a directory with libleanrt.a, SHA256SUMS (which
-#                     must list it) and BUILD.txt or README.txt: by default bin/rc-p7-once-nat-kc5-reclaim8
+#                     must list it) and BUILD.txt or README.txt: by default bin/rc-p7-once-nat-kc5-reclaim11
 #                     (the Rust runtime of p7-once plus kcache v5 and tag reclaim, and the interpreter
 #                     cancel fix in its libleancpp.a; its `features` file says which), else LF_LEANRT_DIR=bin/refs-free-tasks-p7-once (without kcache and
 #                     reclaim), bin/refs-free-tasks-p6 (without once-defer) or bin/leanrt-p6 (the C++
@@ -91,7 +91,7 @@ elif [ "${LF_STATIC_LEAN:-0}" = 1 ]; then
   # With the toolchain's own libleanrt.a, embed/shim/lf_taskhook.c's in-memory patch (made for
   # libleanshared) crashes the static server at start unless LF_TASK_HOOK=0.
   RT_DIR=${LF_LEANRT_DIR:-}
-  if [ -z "$RT_DIR" ] && [ -z "${LF_LEANRT_ARCHIVE:-}" ] && [ -d "$SRC/bin/rc-p7-once-nat-kc5-reclaim8" ]; then RT_DIR=$SRC/bin/rc-p7-once-nat-kc5-reclaim8; fi
+  if [ -z "$RT_DIR" ] && [ -z "${LF_LEANRT_ARCHIVE:-}" ] && [ -d "$SRC/bin/rc-p7-once-nat-kc5-reclaim11" ]; then RT_DIR=$SRC/bin/rc-p7-once-nat-kc5-reclaim11; fi
   if [ -n "$RT_DIR" ]; then
     RT_DIR=$(cd "$RT_DIR" && pwd)
     [ -f "$RT_DIR/libleanrt.a" ] && [ -f "$RT_DIR/SHA256SUMS" ] || { echo "$RT_DIR needs libleanrt.a and SHA256SUMS" >&2; exit 1; }

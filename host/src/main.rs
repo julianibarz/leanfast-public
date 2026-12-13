@@ -97,15 +97,19 @@ fn embedded(cfg: &Config) -> Result<Arc<dyn Engine>, String> {
     if let Err(why) = lf_lean::threadmem::task_hook() {
         lf_core::platform::write_stderr(&format!("leanfastd: pool tasks are not counted for their check ({why})\n"));
     }
-    let store = cfg.store.join("commands");
-    std::fs::create_dir_all(&store).map_err(|e| format!("{}: {e}", store.display()))?;
-    let engine = Arc::new(EmbeddedEngine::new(Some(&store))?);
+    // `no_retention`: the engine's command states and tactic results hold the checked text; they stay
+    // in memory and nothing is written below `STORE/commands`.
+    let store = (!cfg.no_retention).then(|| cfg.store.join("commands"));
+    if let Some(store) = &store {
+        std::fs::create_dir_all(store).map_err(|e| format!("{}: {e}", store.display()))?;
+    }
+    let engine = Arc::new(EmbeddedEngine::new(store.as_deref())?);
     lf_core::platform::write_stderr(&format!(
         "leanfastd: embedded engine: toolchain {}, {} task workers, check stack {} MiB, commands in {}\n",
         rt.config.sysroot.display(),
         rt.config.task_workers,
         rt.config.thread_stack >> 20,
-        store.display()
+        store.as_ref().map_or("memory only (no_retention)".to_string(), |s| s.display().to_string())
     ));
     let watched = watchdog::watch(engine.clone(), Arc::new(LeanVitals(engine)), watchdog::Settings::from_config(cfg));
     Ok(ByContent::new(watched, cfg))

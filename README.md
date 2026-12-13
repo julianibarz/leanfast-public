@@ -7,10 +7,11 @@ results in memory. Built for a swarm of AI agents that check many small edits of
 - Pinned: Lean v4.33.1 (819816b), Mathlib 0df444a360, FormalConjectures 9097e2f9.
 - Platform: Linux x86-64 (the release). A macOS build exists for development only; it lacks the memory
   accounting the server relies on (see Known limits).
-- Status (2026-12-05): this tree is release 0.2.0-rc9t plus `lean -D NAME=VALUE` support (0.2.0-rc9t-opts1),
-  the version behind the lefttosolve.com checking service. Stock Lean stays the authority.
+- Status (2026-12-13): this tree is release 0.2.0-rc9w-lake-noret, the version behind the lefttosolve.com
+  checking service, plus that service's gateway and check pipeline in `lts-api/` (see `lts-api/PINNING.md`).
+  Under `no_retention` no bytes of a checked file are kept on disk. Stock Lean stays the authority.
 - Build: `linux/make-release.sh VERSION OUTDIR` (see `linux/release/INSTALL.md`); with `LF_STATIC_LEAN=1` it
-  links the patched runtime archives in `bin/rc-p7-once-nat-kc5-reclaim8` (built from Lean 4 with the patches in
+  links the patched runtime archives in `bin/rc-p7-once-nat-kc5-reclaim11` (built from Lean 4 with the patches in
   `embed/runtime/`, Apache-2.0, see `NOTICE`).
 
 ## How it works, in one paragraph

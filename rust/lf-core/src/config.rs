@@ -214,6 +214,21 @@ pub struct Config {
     pub check_stack_bytes: usize,
     /// Fraction of rejections (exit code 1) marked for re-checking with stock Lean.
     pub audit_fraction: f64,
+    /// No submitted source text is kept anywhere on disk (a site that promised to keep only a file's
+    /// hash, its verdict and its log). On: the result cache still maps a request's identity to its
+    /// verdict and output; the engine keeps its command states and tactic results in memory only (no
+    /// `STORE/commands`); a bug bundle carries the file's hash and name, not its bytes; no rejection is
+    /// sampled for the stock audit (its record holds the file); the spool transport is off (its
+    /// requests are files), the client only uses the socket; no core dumps (they hold the files in
+    /// flight). The warm-up table keeps only import lines (`warm::header_of`), never anything else.
+    pub no_retention: bool,
+    /// With `no_retention`: true keeps the system's core-dump limit (a core holds the files in flight,
+    /// so this breaks the promise while a core exists; for chasing a crash only). Default false.
+    pub no_retention_keep_cores: bool,
+    /// Server: false turns the result cache off: no answer is looked up in `STORE/objects` or written
+    /// there; every request is checked. For a host where the code being checked could write the store
+    /// (it runs as the server's user) and so plant a verdict for other bytes. Default true.
+    pub result_cache: bool,
     /// Server: interval of "still working" frames. Client: drops the connection and sends the request
     /// again after `client_stall_ms` without any frame. 0 disables either side.
     pub heartbeat_ms: u64,
@@ -296,6 +311,9 @@ impl Default for Config {
             deps_by_content: true,
             quarantine_hours: 24.0,
             bug_dir: None,
+            no_retention: false,
+            no_retention_keep_cores: false,
+            result_cache: true,
             bug_max_per_hour: 20,
             bug_max_bytes: 200 << 20,
             crash_solo_s: 30.0,
@@ -612,6 +630,9 @@ impl Config {
                 "max_lost_workers" => c.max_lost_workers = n()? as usize,
                 "check_stack_mb" => c.check_stack_bytes = ((n()? * (1 << 20) as f64) as usize).max(1 << 20),
                 "audit_fraction" => c.audit_fraction = n()?.min(1.0),
+                "no_retention" => c.no_retention = b()?,
+                "no_retention_keep_cores" => c.no_retention_keep_cores = b()?,
+                "result_cache" => c.result_cache = b()?,
                 "heartbeat_ms" => c.heartbeat_ms = n()? as u64,
                 "client_stall_ms" => c.client_stall_ms = n()? as u64,
                 "client_wait_s" => c.client_wait_ms = (n()? * 1000.0) as u64,
@@ -630,7 +651,19 @@ impl Config {
                 other => return Err(format!("unknown setting \"{other}\"")),
             }
         }
+        c.apply_no_retention();
         Ok(c)
+    }
+
+    /// `no_retention`: turns off what would write a submitted file's bytes to disk, whatever else the
+    /// configuration says. Called after parsing, and again by whoever changes the settings later (the
+    /// client's environment variables).
+    pub fn apply_no_retention(&mut self) {
+        if self.no_retention {
+            self.audit_fraction = 0.0;
+            self.spool = None;
+            self.transport = "socket".to_string();
+        }
     }
 
     /// The engine id that goes into the cache identity.
@@ -703,6 +736,15 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_retention_turns_off_what_writes_the_file() {
+        let c = Config::parse(r#"{"no_retention": true, "spool": "/s", "transport": "auto", "audit_fraction": 0.5, "bug_dir": "/b"}"#).unwrap();
+        assert!(c.no_retention && c.spool.is_none() && c.transport == "socket" && c.audit_fraction == 0.0);
+        assert!(!crate::bugs::Limits::of(&c).keep_contents);
+        let d = Config::parse(r#"{"spool": "/s", "audit_fraction": 0.5}"#).unwrap();
+        assert!(!d.no_retention && d.spool.is_some() && d.audit_fraction == 0.5 && crate::bugs::Limits::of(&d).keep_contents);
+    }
+
     use super::*;
 
     #[test]

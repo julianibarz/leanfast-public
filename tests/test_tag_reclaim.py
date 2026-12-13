@@ -76,6 +76,7 @@ theorem side (a b : Nat) : (a * b) % 3 = (b * a) % 3 := by
 PLAIN = "theorem p : 1 + 1 = 2 := rfl\n#check p\n"
 OTHERS = ("side.lean", "burst.lean", "plain.lean")
 MB = 1 << 20
+SMALL = 40 * MB  # left over the base when the memory is back
 failures = []
 
 
@@ -247,10 +248,18 @@ def main():
             lines = [l for l in log.splitlines() if "its memory was reclaimed" in l or "not reclaimed" in l]
             for l in lines:
                 print("     " + l[:400])
-            check(tr.get("enabled") is True and tr.get("reclaims", 0) >= 1 and tr.get("bytes_freed", 0) >= 200 * MB,
-                  f"[{tag}] status tag_reclaim: {json.dumps(tr)}")
-            check(any("its memory was reclaimed" in l for l in lines) and not any("not reclaimed" in l for l in lines),
-                  f"[{tag}] the log has the reclaim and no refusal")
+            check(not any("not reclaimed" in l for l in lines), f"[{tag}] the log has no refused reclaim")
+            # A runtime whose interrupt releases the unwound frames' values (reclaim9) gives the
+            # hog's memory back by itself, so nothing is left to reclaim. Either is fine; the
+            # memory must be back either way (checked below).
+            if tr.get("reclaims", 0) >= 1:
+                check(tr.get("enabled") is True and tr.get("bytes_freed", 0) >= 200 * MB,
+                      f"[{tag}] status tag_reclaim: {json.dumps(tr)}")
+                check(any("its memory was reclaimed" in l for l in lines), f"[{tag}] the log has the reclaim")
+            else:
+                check(tr.get("enabled") is True and f["after"] - f["base"] <= SMALL,
+                      f"[{tag}] no reclaim, so the hog's memory came back by itself: "
+                      f"{(f['after'] - f['base']) / MB:.0f} MB over the base, {json.dumps(tr)}")
         else:
             check(tr.get("enabled") is False and tr.get("reclaims", 0) == 0, f"[{tag}] no reclaim: {json.dumps(tr)}")
         print(f"     [{tag}] anonymous RSS MB: before the hog {f['base'] / MB:.0f}, peak {f['peak'] / MB:.0f}, "
@@ -258,9 +267,9 @@ def main():
         figs[on] = f
     check(answers[True] == answers[False], "the other checks' answers are the same with and without the reclaim")
     a, b = (figs[k]["after"] - figs[k]["base"] for k in (True, False))
-    check(b >= 200 * MB and a <= 0.4 * b,
+    check(a <= SMALL or (b >= 200 * MB and a <= 0.4 * b),
           f"anonymous RSS over the base 5 s after the hog's answer: {a / MB:.0f} MB with the reclaim, at most "
-          f"40% of {b / MB:.0f} MB without")
+          f"{SMALL / MB:.0f} MB or 40% of {b / MB:.0f} MB without")
     if os.environ.get("LF_RECLAIM_WAIT") != "0":
         waiting(top)
     shutil.rmtree(top, ignore_errors=True)

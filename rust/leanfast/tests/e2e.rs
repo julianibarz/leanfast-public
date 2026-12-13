@@ -55,6 +55,28 @@ fn verdict_then_cache_hit() {
 }
 
 #[test]
+fn without_the_result_cache_every_request_is_checked_and_nothing_is_stored() {
+    let mut s = Scratch::new();
+    s.cfg.result_cache = false;
+    // an entry a check could have planted in the store is not read either
+    let engine = Arc::new(FakeEngine::default());
+    let server = s.start(engine.clone());
+    let f = s.file("a.lean", "exit 1\n");
+    let want = verdict_of("a.lean", "exit 1\n", 1);
+    for n in 1..=3 {
+        assert_eq!(s.run(&[&f]), want);
+        assert_eq!(engine.calls.load(SeqCst), n);
+    }
+    assert_eq!(paths(&s.verdicts(&server)), ["engine", "engine", "engine"]);
+    let st = status(&server);
+    assert_eq!((num(&st, &["cache", "entries"]), num(&st, &["cache", "hits"]), num(&st, &["cache", "writes"])), (0, 0, 0));
+    stop(server);
+    let objects = s.cfg.store.join("objects");
+    let n = std::fs::read_dir(&objects).map_or(0, |d| d.flatten().count());
+    assert_eq!(n, 0, "{objects:?} holds entries");
+}
+
+#[test]
 fn cache_survives_restart_and_rejects_damaged_entries() {
     let s = Scratch::new();
     let f = s.file("a.lean", "persist\n");
@@ -161,16 +183,16 @@ fn other_arguments_are_refused_with_64() {
     let server = s.start(engine.clone());
     let f = s.file("a.lean", "x\n");
     let usage = |why: &str| {
-        killed(64, &format!("not served: {why}; only `lean FILE` is served, with at most -D NAME=VALUE, -DNAME=VALUE, -j N, -jN, --threads N, --threads=N, -M N, -MN, --memory N or --memory=N"))
+        killed(64, &format!("not served: {why}; only `lean FILE` is served, with at most -D NAME=VALUE, -DNAME=VALUE, -j N, -jN, --threads N, --threads=N, -M N, -MN, --memory N or --memory=N, and a module compile's -o, -i, -c, -R/--root, --setup and --json"))
     };
     let cases: [(&[&str], &str); 8] = [
         (&[], "no file"),
         (&["--version"], "the option --version is not supported"),
-        (&[&f, "-DmaxHeartbeats=1"], "the option -DmaxHeartbeats=1 is not supported"),
-        (&["--json", &f], "the option --json is not supported"),
+        (&[&f, "--stats"], "the option --stats is not supported"),
+        (&["-b", "x.bc", &f], "the option -b is not supported"),
         (&["a.lean", "b.lean"], "more than one file"),
         (&[&f, "-M"], "-M needs a value"),
-        (&["-o", "x.olean", &f], "the option -o is not supported"),
+        (&["-o", &f, "--plugin=x.so"], "the option --plugin=x.so is not supported"),
         (&[&f, "--threads"], "--threads needs a value"),
     ];
     for (args, why) in cases {

@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# lts-prebuild: build OMAStatements/OMAReductions modules of the current main snapshot (/srv/lts/fcmain) ahead of
+# the checks, in chunks, at low priority. Runs as lts under a transient systemd unit (Nice 19, idle IO, CPUWeight 10, MemoryMax 16G). Takes the
+# same lock as lts-check, one chunk at a time, and yields whenever a check is waiting (want files in /srv/lts/fcwant).
+#   lts-prebuild queued     modules imported by jobs waiting in the gateway (list on stdin), then exit
+#   lts-prebuild all [N]    every unbuilt module, N per unit (default 150); runs only while the gateway is idle and stops its lake build within ~1 s when a job arrives
+set -uo pipefail
+umask 022
+# lts's state dir (see lts-check): /srv/lts/state when it exists, else /srv/lts. Everything this script writes
+# (log, skip and heavy lists, the lake build's output) is there: /srv/lts itself is root's with the state dir.
+ST=/srv/lts; [ -d /srv/lts/state ] && ST=/srv/lts/state
+WANT=$ST/fcwant LOG=$ST/prebuild.log SKIP=$ST/prebuild.skip HEAVY=$ST/prebuild.heavy ULOG=$ST/prebuild.unit.log
+touch "$SKIP" "$HEAVY"
+log() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
+# the workspace to build in: the current main snapshot ($ST/fcmain, lts-fcsync), held (shared use lock) until the next pin, so it
+# is not removed under a build; re-pinned before every unit, so units follow main. Legacy layout: /srv/lts/fcmain.
+UL=''
+# unpin: give the snapshot back (its use lock), before any wait: a snapshot held is never removed (r5: `all` held the
+# old snapshot through its 150 s wait and yield())
+unpin() { [[ -n $UL ]] && { exec {UL}<&-; UL=''; }; return 0; }
+pin() {
+  local s
+  unpin
+  if [ -L "$ST/fcmain" ]; then
+    for _ in 1 2 3 4 5; do
+      s=$(readlink -f "$ST/fcmain")
+      if [[ $s =~ ^"$ST"/snap/[0-9a-f]{40}$ ]] && [ -e "$s/.lts/use.lock" ] && exec {UL}<"$s/.lts/use.lock"; then
+        # (the lock held is the snapshot's own use.lock: the same inode as at that path)
+        flock -s -w 30 "$UL" && [ -e "$s/.lts/ready" ] &&
+          [[ $(stat -c %d:%i "$s/.lts/use.lock" 2>/dev/null) == "$(stat -L -c %d:%i "/proc/self/fd/$UL" 2>/dev/null)" ]] &&
+          { FCM=$s BUILD_LOCK=$s/.lts/build.lock B=$s/.lake/build/lib/lean; return 0; }
+        exec {UL}<&-; UL=''
+      fi
+      sleep 1
+    done
+    log "cannot pin a snapshot"; exit 75
+  fi
+  FCM=$ST/fcmain BUILD_LOCK=$ST/fcmain.lock B=$ST/fcmain/.lake/build/lib/lean
+}
+# done_in REL: module REL is built in the pinned snapshot (a non-empty .trace and .olean)
+done_in() { [ -s "$B/$1.trace" ] && [ -s "$B/$1.olean" ]; }
+unbuilt() {  # statements first (cheap; a proof often needs only its statement), then reductions; each newest-first
+  local d l pre f m
+  for d in statements reductions; do
+    case $d in statements) l=OMAStatements pre=S_;; *) l=OMAReductions pre=R_;; esac
+    git -c core.hooksPath=/dev/null -C /srv/lts/oma.git log --format= --name-only --diff-filter=A refs/heads/main -- $d |
+      sed -nE "s|^$d/([^/]+)\\.lean\$|\\1|p" | awk '!seen[$0]++' |
+           { if [ $d = reductions ] && [ "${RED_ORDER:-newest}" = oldest ]; then tac; else cat; fi; } |
+      while read -r f; do m=$pre${f//[^A-Za-z0-9]/_}; [ -f "$FCM/$l/$m.lean" ] && ! done_in "$l/$m" && echo "$l.$m"; done |
+      grep -vxF -f "$SKIP" | grep -vxF -f "$HEAVY"
+  done
+}
+# LEAN_NUM_THREADS (lts-prebuild.service.d/helper.conf: 8): passed to lake (and so its lean runs) through the build's
+# env -i, which dropped it before; a number only
+NT=${LEAN_NUM_THREADS:-}; [[ $NT =~ ^[1-9][0-9]{0,2}$ ]] || NT=''
+# moved: main's snapshot is no longer the one pinned (lts-fcsync flipped fcmain); never in the legacy layout
+moved() { [ -L "$ST/fcmain" ] && [[ $(readlink -f "$ST/fcmain") != "$FCM" ]]; }
+# leanfastd's resident memory in GB (largest leanfastd process; 0 when none): the prebuild pauses above
+# LTS_LF_PAUSE_GB (30) and resumes below LTS_LF_RESUME_GB (26) (Dec 6: the leanfastd cgroup hit 49/50 GB beside it)
+lfrss() { local m=0 p r; for p in $(pgrep -x leanfastd 2>/dev/null); do
+    r=$(awk '/^VmRSS:/ {print int($2 / 1048576)}' "/proc/$p/status" 2>/dev/null); (( ${r:-0} > m )) && m=$r; done
+  echo "$m"; }
+memavail() { awk '/^MemAvailable/ {print int($2 / 1048576)}' "${LTS_MEMINFO:-/proc/meminfo}"; }   # (LTS_MEMINFO: tests only)
+build() {  # $@ modules; holds the lock for one lake build. Stopped within ~1 s when a check needs the lock; paused
+  # (SIGSTOP) below 12 GB available memory and resumed above 16 GB; killed below 6 GB (leanfastd and checks come first).
+  # Returns 96 without building, or stops the build within ~1 s, when main's snapshot moved on: a unit builds in the
+  # current snapshot only, and what it finished in the old one is harvested by lts-fcsync once its lock is free.
+  # (the lock waited for in 5 s slices: main moving on meanwhile ends the wait, 96)
+  { local w=0; until flock -w 5 9; do moved && return 96; w=$((w + 5)); (( w >= 600 )) && return 99; done
+    moved && return 96
+    setsid timeout -k 10 "${UNIT_TIMEOUT:-1500}" bwrap --unshare-all --die-with-parent --ro-bind / / --bind "$FCM/.lake" "$FCM/.lake" \
+      --tmpfs /tmp --dev /dev --proc /proc --chdir "$FCM" \
+      env -i PATH=/mnt/oma/elan/bin:/usr/bin:/bin ELAN_HOME=/mnt/oma/elan HOME=/home/lts ${NT:+LEAN_NUM_THREADS=$NT} lake build "$@" > "$ULOG" 2>&1 &
+    local p=$! stopped=0 a mv_at=0
+    # sig SIG: to the unit's process group and to its pid. Right after the start, setsid may not have made the group
+    # yet (r5: `kill -- -$p` alone did nothing then, and the unit ran on, up to 3 h, holding the old snapshot's locks)
+    sig() { kill "-$1" -- "-$p" 2>/dev/null; kill "-$1" "$p" 2>/dev/null; }
+    # stop: TERM (and CONT, if paused), KILL after 15 s
+    stop() { sig TERM; sig CONT
+      for _ in $(seq 30); do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done
+      sig KILL; wait "$p"; }
+    while kill -0 $p 2>/dev/null; do
+      a=$(memavail); r=$(lfrss)
+      if (( a < 6 )); then sig KILL; wait $p; log "memory: $a GB available, unit killed"; return 97; fi
+      if (( (a < 12 || r > ${LTS_LF_PAUSE_GB:-30}) && !stopped )); then sig STOP; stopped=1; log "memory: $a GB available, leanfastd $r GB, paused"
+      elif (( a >= 16 && r < ${LTS_LF_RESUME_GB:-26} && stopped )); then sig CONT; stopped=0; log "memory: $a GB available, leanfastd $r GB, resumed"; fi
+      # all: only while the gateway is idle; queued: give way when a running check needs a build (its union builds it)
+      if { [ "${PREEMPT:-all}" = all ] && { if [ "${MODE:-share}" = idle ]; then ! idle; else wantq; fi; }; } ||
+         { [ "${PREEMPT:-all}" = want ] && wantq; }; then
+        stop; return 98; fi
+      # main moved on: stop (96); or, with FINISH_ON_MOVE=1 (the `all` pass only), let the unit finish in the old
+      # snapshot for up to MOVED_GRACE s (default 1200) after the move: what it builds there is harvested into the
+      # current snapshot by lts-fcsync once this unit lets the old snapshot's build lock go (95: finished after a move)
+      if moved; then
+        if [ "${FINISH_ON_MOVE:-0}" = 1 ] && [ "${PREEMPT:-all}" = all ]; then
+          (( mv_at )) || { mv_at=$(date +%s); log "all: main moved on; the unit finishes in its snapshot (up to ${MOVED_GRACE:-1200} s)"; }
+          if (( $(date +%s) - mv_at >= ${MOVED_GRACE:-1200} )); then stop; return 96; fi
+        else stop; return 96; fi
+      fi
+      sleep 1
+    done
+    wait $p; local rc=$?
+    # (finished in the old snapshot after main moved on: 95 when lake succeeded, else lake's own code, so the caller's
+    # failure bookkeeping (the skip and heavy lists) runs as usual, in that snapshot)
+    (( mv_at && rc == 0 )) && return 95
+    return $rc; } 9>"$BUILD_LOCK"
+}
+# modules whose lean was killed (exit 137: the unit's memory cap) in the last lake build
+oomed() { awk '/Building (OMAStatements|OMAReductions)[.]/ {for (i=1;i<=NF;i++) if ($i=="Building") m=$(i+1)}
+               /Lean exited with code 137/ && m != "" {print m; m=""}' "$ULOG" 2>/dev/null | sort -u; }
+sweep() {
+# lake leaves a ~5 MB <module>.setup.json beside each built module (the import list for that lean run); it is not
+# needed once the module's .trace exists (lake does not rebuild without it), and 60k of them would fill the disk
+find "$FCM/.lake/build/ir/OMAStatements" "$FCM/.lake/build/ir/OMAReductions" -maxdepth 1 -name '*.setup.json' -mmin +1 2>/dev/null |
+  while read -r f; do m=${f#"$FCM"/.lake/build/ir/}; t=$FCM/.lake/build/lib/lean/${m%.setup.json}.trace
+    [ -s "$t" ] && [ "$t" -nt "$f" ] && rm -f "$f"; done
+}
+# a check is waiting for the lock: a want file whose job's lts-check is still running (a job id with a live pid in
+# its work dir), or another lts-owned request (the helper copier's) younger than 90 min
+wantq() { local f id op
+  for f in "$WANT"/j_*; do
+    [ -e "$f" ] || continue; id=${f##*/}
+    if [[ $id =~ ^j_[0-9a-f]{24}$ ]]; then
+      op=$(cat "$ST/work/$id/pid" 2>/dev/null)
+      [[ $op =~ ^[0-9]+$ ]] && kill -0 "$op" 2>/dev/null && return 0
+    else
+      [ -n "$(find "$f" -mmin -90 2>/dev/null)" ] && return 0
+    fi
+  done; return 1; }
+# MODE=idle: run only while the gateway is idle (stop within ~1 s otherwise); MODE=share (default): keep building beside
+# live checks at low CPU weight, and give the lock back within ~1 s only when a check needs a module build
+# (no snapshot held while waiting: unpin first; the caller pins again after)
+yield() { unpin
+          if [ "${MODE:-share}" = idle ]; then until idle; do sleep 10; done; else while wantq; do sleep 2; done; fi
+          while (( $(memavail) < 16 )); do sleep 5; done; }
+# moved_wait: main moved on during a unit: what it finished in the old snapshot is harvested by lts-fcsync's next run
+# (which needs the old snapshot's build lock, free now); wait for that, holding no snapshot
+moved_wait() { sweep; unpin; sleep "${MOVED_WAIT:-150}"; }
+# lost_race: the last unit hit a read-only shared output ("permission denied"): a lost race, not the modules' fault
+lost_race() { grep -aqiE 'permission denied|error code: 13' "$ULOG" 2>/dev/null; }
+case ${1:-} in
+  queued) ULOG=${ULOG%.unit.log}.queued.log   # its own unit log: a queued build may run beside the all pass (another snapshot's lock)
+          pin; mapfile -t mods < <(grep -E '^(OMAStatements|OMAReductions)\.[A-Za-z0-9_]+$' | sort -u)
+          todo=(); for m in "${mods[@]}"; do [ -f "$FCM/$(tr . / <<< "$m").lean" ] && ! done_in "$(tr . / <<< "$m")" && todo+=("$m"); done
+          (( ${#todo[@]} )) || exit 0
+          s=$(date +%s); PREEMPT=want build "${todo[@]}"; rc=$?
+          # (main moved on: once more, in the new snapshot)
+          if (( rc == 96 )); then pin; todo=(); for m in "${mods[@]}"; do [ -f "$FCM/$(tr . / <<< "$m").lean" ] && ! done_in "$(tr . / <<< "$m")" && todo+=("$m"); done
+            (( ${#todo[@]} )) && { PREEMPT=want build "${todo[@]}"; rc=$?; }; fi
+          log "queued: ${#todo[@]} modules, exit $rc, $(( $(date +%s) - s )) s";;
+  all)    N=${2:-100}; UNIT_TIMEOUT=10800; pin; mapfile -t todo < <(unbuilt); log "all: ${#todo[@]} unbuilt, units of $N"
+          # a stopped lake build keeps what it finished (each module's trace is written when it is done)
+          i=0
+          while (( i < ${#todo[@]} )); do yield; pin
+            ch=(); for m in "${todo[@]:i:N}"; do [ -f "$FCM/$(tr . / <<< "$m").lean" ] && ! done_in "$(tr . / <<< "$m")" &&
+              ! grep -qxF "$m" "$SKIP" "$HEAVY" && ch+=("$m"); done
+            (( ${#ch[@]} )) || { i=$((i + N)); continue; }
+            s=$(date +%s); build "${ch[@]}"; rc=$?
+            if (( rc == 99 )); then log "all: lock busy for 600 s, retry"; continue; fi
+            if (( rc == 97 )); then continue; fi
+            if (( rc == 98 )); then sweep; log "all: stopped for a check after $(( $(date +%s) - s )) s"; continue; fi
+            # (main moved on: the unit again in the new snapshot, after lts-fcsync's next run, which harvests what it
+            # finished in the old one, could)
+            if (( rc == 96 )); then log "all: main moved on, unit stopped after $(( $(date +%s) - s )) s; re-pinning"; moved_wait; continue; fi
+            # (FINISH_ON_MOVE: the unit finished in the old snapshot after main moved on: wait for the harvest, then the
+            # same chunk again in the new snapshot, where what came over built drops out and a module whose source
+            # changed is built anew; the old snapshot let go first)
+            if (( rc == 95 )); then sweep; log "all: unit finished in the old snapshot after main moved on, $(( $(date +%s) - s )) s; re-pinning after the harvest"; moved_wait; continue; fi
+            if (( rc == 124 && N > 1 )); then N=$(( N / 2 )); log "all: unit over 1500 s, now units of $N"; continue; fi
+            # modules of this unit still unbuilt: killed for memory (lean exit 137) -> the heavy list, built one at a time
+            # at the end; any other failure -> skipped from now on (a check builds them on demand)
+            # (a shared read-only output in the way, "permission denied": a lost race, not the modules' fault; not skipped)
+            oom=$(oomed); nf=0 nh=0; ro=0; lost_race && ro=1
+            for m in "${ch[@]}"; do done_in "$(tr . / <<< "$m")" && continue
+              if grep -qxF "$m" <<< "$oom"; then echo "$m" >> "$HEAVY"; nh=$((nh+1)); elif (( ! ro )); then echo "$m" >> "$SKIP"; nf=$((nf+1)); fi; done
+            (( ro )) && log "all: unit hit a read-only shared output (permission denied); its unbuilt modules are not skipped"
+            sweep; i=$((i + N)); log "all: unit ${#ch[@]} exit $rc $(( $(date +%s) - s )) s, $nf failed, $nh heavy; $(( ${#todo[@]} - i )) to go"
+          done; log "all: light pass done"
+          # heavy pass: one module per lake build (its lean gets the unit's whole memory), oldest list entries first
+          mapfile -t hv < <(awk '!seen[$0]++' "$HEAVY"); log "all: heavy pass, ${#hv[@]} modules"
+          # (re-pinned before every build like the units: a module no longer on main is dropped)
+          # (r5: main moving on is handled as in the light pass: the old snapshot let go, a wait for the harvest, then the
+          # module again in the new snapshot unless it came over built; a lost race puts nothing on the skip list)
+          for m in "${hv[@]}"; do
+            mf=$(tr . / <<< "$m") rc=0
+            while :; do yield; pin
+              [ -f "$FCM/$mf.lean" ] && ! done_in "$mf" || { rc=-1; break; }
+              s=$(date +%s); build "$m"; rc=$?
+              if (( rc == 96 )); then log "heavy: $m: main moved on, stopped after $(( $(date +%s) - s )) s; re-pinning"; moved_wait; continue; fi
+              (( rc == 97 || rc == 98 || rc == 99 )) || break
+            done
+            (( rc == -1 )) && continue   # (not on main any more, or built meanwhile)
+            if ! done_in "$mf"; then
+              if lost_race; then log "heavy: $m hit a read-only shared output (permission denied); not skipped"
+              else echo "$m" >> "$SKIP"; fi
+            fi
+            sweep; log "heavy: $m exit $rc $(( $(date +%s) - s )) s"
+          done; unpin; log "all: done";;
+  *) echo "usage: lts-prebuild queued|all [N]" >&2; exit 64;;
+esac
