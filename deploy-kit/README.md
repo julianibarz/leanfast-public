@@ -20,8 +20,9 @@ Status, 2026-12-15:
 - Without the old server's data: `install.sh bootstrap` (new, 2026-12-17) creates the first workspace
   `/srv/lts/state/fcmain.base` and the first snapshot. Merged-library modules then build on demand (slow at first);
   a full prebuild (`systemctl start lts-prebuild`) takes about a day.
-- Main's tools/check.sh 403ed63a is not yet in `parity_checksh`: until it is reviewed and added, would-be accepts
-  come back as faults (rejects are unaffected).
+- `parity_checksh` includes main's tools/check.sh 403ed63a (reviewed 2026-12-17: only the INSERT list separator
+  changed; lts-check unaffected).
+- `hf-space/` is not production-ready yet (see its README).
 - This does not run as is in a container without root and systemd, such as a Hugging Face Space. It also uses bubblewrap
   (user namespaces), sudo, systemd memory scopes and about 80 GB of persistent disk.
 - `hetzner/swarm.pub` is a placeholder. The key put there gets passwordless sudo on the machine.

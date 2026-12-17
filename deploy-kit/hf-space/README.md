@@ -9,6 +9,12 @@ startup_duration_timeout: 1h
 pinned: false
 ---
 
+> **Status 2026-12-17: not production-ready yet.** An independent review (Codex) found five high-severity issues
+> still being fixed: no-sandbox mode exposes the audit key; jobs can read each other's work files; compiler
+> diagnostics can keep submitted text in lts.db; no guarantee against swap; the Space cannot start if the runtime
+> denies namespaces. Prefer `../hetzner/` on a box with root and systemd until these are closed.
+
+
 # lefttosolve.com Lean checking server (Docker Space)
 
 The checking server of lefttosolve.com in one container: **leanfast** (the Lean 4.33.1 checking server,
