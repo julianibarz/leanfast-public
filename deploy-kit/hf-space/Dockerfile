@@ -95,7 +95,8 @@ RUN set -eux; mkdir -p /mnt/oma; cd /tmp \
     && T=/mnt/oma/elan/toolchains/leanprover--lean4---v4.33.1 \
     && curl -fsSL -o lean.tar.zst https://github.com/leanprover/lean4/releases/download/v4.33.1/lean-4.33.1-linux.tar.zst \
     && echo "$LEAN_TGZ_SHA256  lean.tar.zst" | sha256sum -c - \
-    && mkdir -p $T && tar --zstd -xf lean.tar.zst -C $T --strip-components=1 && rm lean.tar.zst && $T/bin/lean --version
+    && mkdir -p $T && tar --zstd -xf lean.tar.zst -C $T --strip-components=1 && rm lean.tar.zst && $T/bin/lean --version \
+    && chown -R root:root /mnt/oma/elan && chmod -R a+rX,go-w /mnt/oma/elan
 RUN set -eux; export PATH=/mnt/oma/elan/bin:$PATH \
     && git init -q /mnt/oma/fc && git -C /mnt/oma/fc remote add origin https://github.com/google-deepmind/formal-conjectures \
     && cd /mnt/oma/fc && git fetch -q --depth 1 origin "$FC_REV" && git checkout -q FETCH_HEAD \
@@ -103,7 +104,9 @@ RUN set -eux; export PATH=/mnt/oma/elan/bin:$PATH \
     && { lake exe cache get || [ "$MATHLIB_FROM_SOURCE" = 1 ]; } \
     && lake build FormalConjecturesUtil FormalConjecturesForMathlib \
     && rm -rf /root/.cache \
-    && chown -R root:root /mnt/oma && chmod -R a+rX,go-w /mnt/oma
+    && chown -R root:root /mnt/oma/fc && chmod -R a+rX,go-w /mnt/oma/fc \
+    && chown root:root /mnt/oma && chmod 755 /mnt/oma
+# (each layer fixes only the files it made: a recursive chown of /mnt/oma/elan here would copy its 2.5 GB again)
 # <<< oma
 
 # the production scripts and gateway, byte for byte from the pinned public commit (sha256 list in rootfs)
@@ -171,9 +174,9 @@ RUN set -eux; for c in /etc/leanfast/${LEANFAST_VERSION}/leanfast.json /var/lib/
       grep -E '"(concurrency|thread_budget|memory_(soft|hard|abort|idle_restart)_gb)"' "$c"; done
 
 # start.sh (replaces systemd) and its shims, root's
-COPY --chown=root:root --chmod=755 rootfs/opt/lts-space/start.sh rootfs/opt/lts-space/as-lts /opt/lts-space/
+COPY --chown=root:root --chmod=755 rootfs/opt/lts-space/start.sh rootfs/opt/lts-space/as-lts rootfs/opt/lts-space/guards.sh /opt/lts-space/
 COPY --chown=root:root --chmod=755 rootfs/opt/lts-space/shims/ /opt/lts-space/shims/
-COPY --chown=root:root --chmod=755 rootfs/opt/lts-space/nosandbox/ /opt/lts-space/nosandbox/
+COPY --chown=root:root --chmod=755 rootfs/opt/lts-space/sandbox/ /opt/lts-space/sandbox/
 # (the Space runs the image as uid 1000 anyway; this makes a plain `docker run` do the same)
 USER 1000
 ENV HOME=/home/lts PATH=/mnt/oma/elan/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

@@ -1,7 +1,8 @@
 #!/bin/bash
-# For lts-prebuild-feed only: its `systemd-run --unit lts-prebuild-queued ... -p StandardInput=file:LIST lts-prebuild
+# For lts-prebuild-feed and warm-up: `systemd-run --unit lts-prebuild-queued ... -p StandardInput=file:LIST lts-prebuild
 # queued` becomes a direct, low-priority run of the command with LIST on stdin (no unit, no cgroup memory cap:
-# lts-prebuild pauses and kills its own lake build on low available memory). User/Group: we are lts already.
+# lts-prebuild uses start.sh's cgroup MemAvailable file). User/Group: we are lts already.
+set -o pipefail
 in=
 while [ $# -gt 0 ]; do case $1 in
   --quiet|--collect|--scope|--wait) shift;;
@@ -12,5 +13,38 @@ while [ $# -gt 0 ]; do case $1 in
   -*) echo "systemd-run shim: unsupported option $1" >&2; exit 1;;
   *) break;; esac; done
 IONICE=(); ionice -c3 true 2>/dev/null && IONICE=(ionice -c3)
-if [ -n "$in" ]; then exec nice -n 19 "${IONICE[@]}" "$@" < "$in"; fi
-exec nice -n 19 "${IONICE[@]}" "$@"
+RUN=${LTS_RUN:-/run/lts-space}
+mkdir -p "$RUN" || exit 1
+# One feed runs at a time in start.sh. Announce its wait before taking the shared lock;
+# warm-up checks again after locking so an already waiting feed always goes first.
+if [ "${LTS_PREBUILD_WARMUP:-0}" = 1 ]; then
+  exec 9>"$RUN/prebuild.lock" || exit 99
+  while :; do
+    if [ ! -e "$RUN/prebuild.feed-waiting" ] && flock -n 9; then
+      [ ! -e "$RUN/prebuild.feed-waiting" ] && break
+      flock -u 9
+    fi
+    sleep "${LTS_PREBUILD_LOCK_POLL_S:-1}"
+  done
+else
+  : > "$RUN/prebuild.feed-waiting" || exit 99
+  trap 'rm -f "$RUN/prebuild.feed-waiting"' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  exec 9>"$RUN/prebuild.lock" || exit 99
+  flock 9 || exit 99
+  rm -f "$RUN/prebuild.feed-waiting"
+fi
+# The unchanged queued script logs its build result but returns log()'s success.
+# Recover only a new queued result, while holding the lock; a no-op must not reuse
+# a previous chunk's result. A real command failure always takes precedence.
+LOG=${LTS_PREBUILD_LOG:-/srv/lts/state/prebuild.log}
+before=0; [ ! -f "$LOG" ] || before=$(wc -c < "$LOG")
+if [ -n "$in" ]; then nice -n 19 "${IONICE[@]}" "$@" < "$in"
+else nice -n 19 "${IONICE[@]}" "$@"; fi
+rc=$?
+if (( rc == 0 )) && [ -f "$LOG" ]; then
+  recorded=$(tail -c +$((before + 1)) "$LOG" | sed -nE 's/^.* queued: .* exit ([0-9]+),.*$/\1/p' | tail -n 1)
+  [ -z "$recorded" ] || rc=$recorded
+fi
+exit "$rc"

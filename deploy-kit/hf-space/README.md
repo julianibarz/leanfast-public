@@ -9,12 +9,6 @@ startup_duration_timeout: 1h
 pinned: false
 ---
 
-> **Status 2026-12-17: not production-ready yet.** An independent review (Codex) found five high-severity issues
-> still being fixed: no-sandbox mode exposes the audit key; jobs can read each other's work files; compiler
-> diagnostics can keep submitted text in lts.db; no guarantee against swap; the Space cannot start if the runtime
-> denies namespaces. Prefer `../hetzner/` on a box with root and systemd until these are closed.
-
-
 # lefttosolve.com Lean checking server (Docker Space)
 
 The checking server of lefttosolve.com in one container: **leanfast** (the Lean 4.33.1 checking server,
@@ -31,7 +25,7 @@ systemd replaced by `start.sh`. The scripts and the gateway binary are byte for 
 1. Create a Space: SDK **Docker**, blank template. Push the files of this folder to it: `Dockerfile`, `README.md`,
    `smoke.py`, `.dockerignore`, `rootfs/`.
 2. **Hardware**: *1x RTX PRO 6000* (23 vCPU, 256 GB RAM, 475 GB disk), or any CPU tier with at least 16 vCPU and
-   64 GB. The GPU is not used.
+   64 GB RAM and at least 200 GB disk. The GPU is not used.
 3. **Sleep time**: *Never* (Settings → Sleep time). A sleeping Space loses its queue and starts cold.
 4. **Secret** `LTS_KEYS_JSON` (Settings → Variables and secrets → New secret): the API keys as one JSON object,
    `{"<key id>": "<hex secret>", ...}`. The production `keys.json` works as it is. Without this secret the Space
@@ -69,9 +63,10 @@ To switch the site over, point its checker URL at `https://<owner>-<space>.hf.sp
   container stops, because every check would be a fault. Plain Docker's default profile refuses it
   (`--security-opt seccomp=unconfined` allows it). It is not yet known whether Hugging Face's runtime allows it.
 * **User namespaces for bubblewrap** (the sandbox): `sandbox: bubblewrap works` in the log. If the log says
-  `bubblewrap cannot make namespaces here`, the container stops unless `LTS_ALLOW_NO_SANDBOX=1` is set (see
-  *Security*). With plain Docker the sandbox needs `--security-opt seccomp=unconfined --security-opt
+  `bubblewrap cannot make namespaces here`, the container stops. There is no unsandboxed mode. With plain Docker the sandbox needs `--security-opt seccomp=unconfined --security-opt
   systempaths=unconfined --security-opt apparmor=unconfined`; no `--privileged` is needed.
+* **No swap**: `swap: ok` in the log. The container stops if a swap device is active and its cgroup may swap
+  (`memory.swap.max` is not 0): swapped pages could keep submitted text. Production ran `swapoff -a`.
 
 ## Parity gate
 
@@ -97,8 +92,10 @@ Runtime (Space variables). The defaults are production's drop-ins.
 | `LTS_KEY_LIMITS` | `lts-sitelane-1:40:150,lts-batchcheck-1:60:150` | rented.conf |
 | `LTS_SHADOW_KEYS` | `lts-shadow-2` | shadow.conf |
 | `LTS_KEY_MAX_TRY_S` | `lts-sitelane-1:1800` | trycap.conf |
-| `LTS_PREBUILD_ALL` | 1 | warm-up: builds every module of the merged libraries in the background, in chunks of `LTS_PREBUILD_CHUNK` (200), from `LTS_PREBUILD_DELAY_S` (300) after the start. It runs at nice 19 with `LEAN_NUM_THREADS=LTS_PREBUILD_THREADS` (8) and yields to checks. It takes many hours of CPU. With 0, the checks build the modules they import, on demand. |
-| `LTS_ALLOW_NO_SANDBOX` | 0 | see *Security* |
+| `LTS_PREBUILD_ALL` | 1 if at least 120 GB free | warm-up: builds every module of the merged libraries in the background; skipped if `df` reports less than 120 GB free on `/srv/lts/state` (also when explicitly set to 1). With 0, checks build modules on demand. Requires at least 200 GB disk in total. |
+| `LTS_PREBUILD_CHUNK`, `LTS_PREBUILD_DELAY_S`, `LTS_PREBUILD_THREADS` | 200, 300, 8 | warm-up chunk size, delay after start (seconds), and Lean threads. Runs at nice 19, yields to checks and gives the queued feed priority between chunks. Takes many hours of CPU. |
+| `LTS_PREBUILD_RETRY_S` | 30 | delay before retrying the same chunk after exit 98 (preempted), 96 (snapshot moved), 99 (lock wait), or 124 (timeout); at most 5 tries. Other failures and exhausted retries are logged before moving on. |
+| `LTS_LF_PAUSE_GB`, `LTS_LF_RESUME_GB` | soft limit, soft limit minus 4 | prebuild pauses/resumes at these leanfastd RSS thresholds, for warm-up and the queued feed. Read at start from `memory_soft_gb` in `/etc/leanfast/0.2.0-rc9w-lake-noret/leanfast.json`; either variable can override its default. |
 | `LTS_PORT` | 7860 | listen port (must match `app_port`) |
 
 Build time. Hugging Face also passes Space variables to the build. Changing one rebuilds from that layer, which
@@ -118,6 +115,10 @@ The defaults are production's values, sized for its 64 GB VM. For the 256 GB tie
 LF_MEMORY_IDLE_RESTART_GB=90 LTS_WORKERS=14`. For a 16 GB box: `3 3 6 8 9 5` and `LTS_WORKERS=2`.
 leanfastd's limits are build arguments on purpose. The server refuses a configuration that its own user could
 change (`--require-read-only-config`), so the configuration is root's and is written at build time.
+The 256 GB example therefore gives prebuild pause/resume thresholds of 110/106 GB automatically. When cgroup v2
+`memory.max` is numeric, start.sh refreshes `/run/lts-space/prebuild.meminfo` every 3 seconds with available memory
+equal to `max(0, memory.max - memory.current)` and passes it as `LTS_MEMINFO` to both prebuild paths. With an unlimited
+or absent cgroup limit, prebuild uses `/proc/meminfo`.
 
 ## Cold start, state
 
@@ -161,22 +162,11 @@ The VM's model is kept as far as a single-user container allows.
 
 What the VM had that this does not:
 * separate users: `lf`, `ltsapi` and `lts` are one uid here, so isolation rests on the namespaces;
-* cgroup memory caps: leanfast's own memory limits remain.
+* per-build cgroup memory caps: leanfast's own memory limits remain, and prebuild pauses/kills builds using the
+  container's available memory when cgroup v2 supplies a numeric limit.
 
-**Without the sandbox** (`LTS_ALLOW_NO_SANDBOX=1`, for a runtime without user namespaces): lts-check's `bwrap` calls
-run their command directly through a shim, and leanfastd runs unconfined. Everything runs as one uid. Code that a
-submitted Lean file runs at compile time (macros, `#eval`, `initialize`, ...) could therefore do the following.
-main's lint refuses those commands, but lint is a parser, not a sandbox.
-* **Read** the audit key (and so forge the axiom-audit marker of its own check), other jobs' files under
-  `/srv/lts/state/work`, and the job database.
-* **Write** the job database `/srv/lts/api/lts.db` (forging verdicts), the workspace snapshots and leanfast's store.
-* **Reach the network.**
-* **Read the API keys** while `keys.json` exists. This is only partly mitigated: in this mode `start.sh` deletes
-  `keys.json` as soon as the gateway has loaded it. The secrets then exist only in the gateway's memory and in the
-  Space settings. If the gateway ends, the container stops, and the Space starts again from the secret.
-
-Use that mode only for submitters you trust, or as a stopgap. Prefer a runtime with user namespaces: any VM, or
-Docker with the options above.
+There is no mode without the sandbox, and none with swap: start.sh refuses to serve (`rootfs/opt/lts-space/guards.sh`,
+tested by `tests/guards-test.sh`).
 
 ## Files
 
@@ -188,7 +178,9 @@ Docker with the options above.
 * `rootfs/opt/lts-space/bootstrap.sh`: the open-math-agents clone and install.sh's `bootstrap`, run as lts.
 * `rootfs/opt/lts-space/as-lts`: the clean environment for lts-check and lts-kill.
 * `rootfs/opt/lts-space/shims/`: `systemctl` and `systemd-run` stand-ins for the unchanged `lts-prebuild-feed`.
-* `rootfs/opt/lts-space/nosandbox/bwrap`: the no-sandbox shim. It is on PATH only in no-sandbox mode.
+  Feed and warm-up share `/run/lts-space/prebuild.lock`; `tests/warmup-test.sh` tests memory, priority and retries.
+* `rootfs/opt/lts-space/sandbox/bwrap`: first on PATH; every sandbox the unchanged scripts make also hides `/srv/lts/api` (keys, job database), which on the VM belonged to another user. `tests/sandbox-wrapper-test.sh [--real]`.
+* `rootfs/opt/lts-space/guards.sh`: the fail-closed start checks (sandbox, swap); `tests/guards-test.sh` tests them.
 * `rootfs/etc`, `rootfs/srv`, `rootfs/home`: production's configuration from deploy-kit/hetzner/files. These files
   are not in the public repository.
 * `smoke.py`: the end-to-end check above.

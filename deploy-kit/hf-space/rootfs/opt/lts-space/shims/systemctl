@@ -1,4 +1,4 @@
 #!/bin/bash
 # For lts-prebuild-feed only (start.sh's feed loop puts this dir first in PATH): `systemctl is-active -q
-# lts-prebuild-queued`. The loop runs the queued prebuild in the foreground, so none is ever active when the feed looks.
+# lts-prebuild-queued`. The feed runs in the foreground; systemd-run serializes it with warm-up, giving the feed priority.
 case "$*" in *is-active*) exit 3;; *) echo "systemctl shim: unsupported: $*" >&2; exit 1;; esac

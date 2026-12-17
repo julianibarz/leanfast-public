@@ -1,5 +1,5 @@
 #!/bin/bash
 # LTS_CHECK / LTS_KILL prefix: the clean environment `sudo -n -u lts` gave lts-check and lts-kill on the VM (the
-# gateway's own variables are not passed on). PATH: start.sh's (with the bwrap shim first in no-sandbox mode).
+# gateway's own variables are not passed on). PATH: start.sh's.
 exec env -i PATH="${LTS_AS_LTS_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}" HOME=/home/lts USER=lts \
   LOGNAME=lts SHELL=/bin/bash LANG=C.UTF-8 "$@"

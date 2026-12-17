@@ -11,12 +11,50 @@
 # Idempotent: every step checks before it changes. Secrets (keys.json, audit.key) and lts.db are NOT in the bundle;
 # they come over ssh stdin at cutover. Caddy stays stopped until /etc/lts/hostname.env names the host.
 set -euo pipefail
-B=$(cd "$(dirname "$0")" && pwd); F=$B/files; V=0.2.0-rc9w-lake-noret; OLDV=0.2.0-rc9w-lake
-TC=/mnt/oma/elan/toolchains/leanprover--lean4---v4.33.1; CD=/var/lib/leanfast/config
+B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); F=$B/files; V=0.2.0-rc9w-lake-noret; OLDV=0.2.0-rc9w-lake
+OMA_ROOT=${OMA_ROOT:-/mnt/oma}
+TC=${TC:-$OMA_ROOT/elan/toolchains/leanprover--lean4---v4.33.1}; CD=/var/lib/leanfast/config
+LTS_ROOT=${LTS_ROOT:-/srv/lts}; LTS_STATE_DIR=${LTS_STATE_DIR:-$LTS_ROOT/state}
+OMA_URL=${OMA_URL:-https://github.com/lefttosolve2/open-math-agents}
 ELAN_SHA=0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2
 log() { echo "[lts-install $(date -u +%T)Z] $*"; }
-[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
 inst() { install -D -o "$2" -g "$3" -m "$4" "$F/$1" "/$1"; }   # path under files/, owner, group, mode
+
+# These helpers run as lts; sourcing this file also lets the local regression test exercise them without root.
+oma_clone() (
+  set -euo pipefail
+  repo=$1; state=$2; url=$3
+  [ ! -f "$repo/HEAD" ] || return 0
+  t=$(mktemp -d "$state/.omaclone.XXXXXX")
+  trap 'rm -rf "$t"' EXIT
+  trap 'exit 1' HUP INT TERM
+  # blob-less, with every commit's trees: `lts-prebuild all` (lts-prebuild.service) reads main's whole history with
+  # git log --name-only. (The Space clones with --filter=tree:0 and warms up without it.) Blobs come in one batch
+  # later (oma_prefetch).
+  log "cloning $url (blob-less)"
+  timeout -k 10 "${LTS_OMA_CLONE_TIMEOUT_S:-7200}" git clone -q --bare --filter=blob:none "$url" "$t/oma.git"
+  git -C "$t/oma.git" config remote.origin.fetch '+refs/heads/main:refs/heads/main'
+  GIT_NO_LAZY_FETCH=1 git -C "$t/oma.git" ls-tree refs/heads/main -- tools data statements reductions proofs >/dev/null
+  # /srv/lts is root's; fill the existing directory owned by lts rather than replacing it.
+  mkdir -p "$repo"
+  shopt -s dotglob
+  mv "$t/oma.git"/* "$repo/"
+)
+
+oma_prefetch() (
+  set -euo pipefail
+  repo=$1; state=$2
+  [ ! -L "$state/fcmain" ] || return 0
+  # git archive otherwise lazily downloads the selected blobs one at a time.
+  W=$(mktemp -d "$state/.omaprefetch.XXXXXX") || { log "prefetch failed (cannot make temporary worktree)"; return 0; }
+  trap 'rm -rf "$W" || log "prefetch directory cleanup failed"; git -C "$repo" worktree prune || log "prefetch worktree cleanup failed"' EXIT
+  trap 'exit 1' HUP INT TERM
+  log "prefetching main's tools/ data/ statements/ reductions/ blobs (one batch)"
+  if git -C "$repo" worktree add -q --no-checkout --detach "$W" refs/heads/main &&
+     git -C "$W" sparse-checkout set --no-cone tools data statements reductions &&
+     timeout -k 10 1200 git -c core.hooksPath=/dev/null -C "$W" checkout -q --detach refs/heads/main; then :
+  else log "prefetch failed (lts-fcsync fetches what is missing one by one)"; fi
+)
 
 base() {
   [ "$(uname -m)" = x86_64 ] || { log "x86-64 only (the leanfast release is x86-64)"; exit 1; }
@@ -84,17 +122,16 @@ base() {
 toolchain() {   # only when the rsync from lts-check-1 is not possible
   log "elan v4.4.0 (sha256 pinned, no curl|sh) + Lean v4.33.1 in /mnt/oma/elan; formal-conjectures + Mathlib cache in /mnt/oma/fc"
   chown -R lts:lts /mnt/oma
-  install -d -o lts -g lts -m 755 /srv/lts/oma.git   # /srv/lts is root's: lts cannot create it
+  install -d -o lts -g lts -m 755 "$LTS_ROOT/oma.git"   # /srv/lts is root's: lts cannot create it
+  sudo -u lts -H bash -c "$(declare -f log oma_clone); oma_clone \"\$@\"" -- "$LTS_ROOT/oma.git" "$LTS_STATE_DIR" "$OMA_URL"
   sudo -u lts -H bash -s <<SH
 set -euo pipefail
 export ELAN_HOME=/mnt/oma/elan PATH=/mnt/oma/elan/bin:\$PATH
 if [ ! -x /mnt/oma/elan/bin/elan ]; then t=\$(mktemp -d); cd \$t
   curl -fsSL -o elan.tgz https://github.com/leanprover/elan/releases/download/v4.4.0/elan-x86_64-unknown-linux-gnu.tar.gz
   echo "$ELAN_SHA  elan.tgz" | sha256sum -c -; tar xzf elan.tgz; ./elan-init -y --default-toolchain none --no-modify-path; cd /; rm -rf \$t; fi
-[ -f /srv/lts/oma.git/HEAD ] || { git clone -q --bare --filter=blob:none https://github.com/lefttosolve2/open-math-agents /srv/lts/oma.git
-  git -C /srv/lts/oma.git config remote.origin.fetch '+refs/heads/main:refs/heads/main'; }
-git -C /srv/lts/oma.git fetch -q origin
-C=\$(cat /srv/lts/fc_rev)
+git -C "$LTS_ROOT/oma.git" fetch -q origin
+C=\$(cat "$LTS_ROOT/fc_rev")
 [ -d /mnt/oma/fc/.git ] || { git init -q /mnt/oma/fc; git -C /mnt/oma/fc remote add origin https://github.com/google-deepmind/formal-conjectures; }
 cd /mnt/oma/fc; git fetch -q --depth 1 origin \$C; git checkout -q FETCH_HEAD
 lake exe cache get; lake build FormalConjecturesUtil FormalConjecturesForMathlib
@@ -104,24 +141,25 @@ SH
 }
 
 bootstrap() {   # after toolchain, without the copy: the first workspace (what transfer.sh used to bring)
-  S=/srv/lts/state; B=$S/fcmain.base
-  [ -x $TC/bin/lean ] && [ -d /mnt/oma/fc/.lake/build ] || { log "run install.sh toolchain first"; exit 1; }
-  [ "$(tr -d '[:space:]' < /srv/lts/fc_rev)" = "$(git -C /mnt/oma/fc rev-parse HEAD)" ] || { log "/mnt/oma/fc is not at /srv/lts/fc_rev"; exit 1; }
-  if [ -L $S/fcmain ] || [ -d $B/.lake ]; then log "workspace exists already ($(readlink $S/fcmain || echo $B))"
+  S=$LTS_STATE_DIR; B=$S/fcmain.base
+  [ -f "$LTS_ROOT/oma.git/HEAD" ] || { log "run install.sh toolchain first (no oma.git)"; exit 1; }
+  [ -x "$TC/bin/lean" ] && [ -d "$OMA_ROOT/fc/.lake/build" ] || { log "run install.sh toolchain first"; exit 1; }
+  [ "$(tr -d '[:space:]' < "$LTS_ROOT/fc_rev")" = "$(git -C "$OMA_ROOT/fc" rev-parse HEAD)" ] || { log "$OMA_ROOT/fc is not at $LTS_ROOT/fc_rev"; exit 1; }
+  if [ -L "$S/fcmain" ] || [ -d "$B/.lake" ]; then log "workspace exists already ($(readlink "$S/fcmain" || echo "$B"))"
   else
-    log "first workspace $B: formal-conjectures at $(cat /srv/lts/fc_rev) + the merged libraries' lean_lib entries (as tools/check.sh)"
-    rm -rf $B.new; install -d -o lts -g lts -m 755 $B.new
+    log "first workspace $B: formal-conjectures at $(cat "$LTS_ROOT/fc_rev") + the merged libraries' lean_lib entries (as tools/check.sh)"
+    rm -rf "$B.new"; install -d -o lts -g lts -m 755 "$B.new"
     sudo -u lts -H bash -s <<SH
 set -euo pipefail
-cd /mnt/oma/fc
+cd "$OMA_ROOT/fc"
 # sources and root files (not .git, not .lake), copies: the base must be lts's (Lake writes beside them)
-tar --exclude=./.git --exclude=./.lake -cf - . | tar -xf - -C $B.new
-mkdir -p $B.new/.lake $B.new/OMAStatements $B.new/OMAReductions
+tar --exclude=./.git --exclude=./.lake -cf - . | tar -xf - -C "$B.new"
+mkdir -p "$B.new/.lake" "$B.new/OMAStatements" "$B.new/OMAReductions"
 # FC's own build (FormalConjecturesUtil, ForMathlib, warm modules) copied; the packages (Mathlib etc.) shared read-only
-cp -a /mnt/oma/fc/.lake/build $B.new/.lake/build
-ln -s /mnt/oma/fc/.lake/packages $B.new/.lake/packages
-for e in /mnt/oma/fc/.lake/*; do n=\${e##*/}; case \$n in build|packages) ;; *) cp -a "\$e" $B.new/.lake/;; esac; done
-cd $B.new
+cp -a "$OMA_ROOT/fc/.lake/build" "$B.new/.lake/build"
+ln -s "$OMA_ROOT/fc/.lake/packages" "$B.new/.lake/packages"
+for e in "$OMA_ROOT/fc/.lake/"*; do n=\${e##*/}; case \$n in build|packages) ;; *) cp -a "\$e" "$B.new/.lake/";; esac; done
+cd "$B.new"
 python3 -I - <<'PY'
 text = open("lakefile.toml", encoding="utf-8").read()
 opts = "leanOptions = { autoImplicit = true, relaxedAutoImplicit = true }"
@@ -132,12 +170,13 @@ open("lakefile.toml", "w", encoding="utf-8").write(text)
 PY
 grep -c 'name = "OMA' lakefile.toml
 SH
-    mv -T $B.new $B
+    mv -T "$B.new" "$B"
   fi
-  install -d -o lts -g lts -m 755 $S/snap
+  install -d -o lts -g lts -m 755 "$S/snap"
+  sudo -u lts -H bash -c "$(declare -f log oma_prefetch); oma_prefetch \"\$@\"" -- "$LTS_ROOT/oma.git" "$S"
   log "first snapshot of main (lts-fcsync; minutes: it copies the workspace and the merged sources)"
-  sudo -u lts -H /srv/lts/bin/lts-fcsync
-  [ -L $S/fcmain ] && log "fcmain -> $(readlink $S/fcmain)" || { log "no snapshot made"; exit 1; }
+  sudo -u lts -H "$LTS_ROOT/bin/lts-fcsync"
+  [ -L "$S/fcmain" ] && log "fcmain -> $(readlink "$S/fcmain")" || { log "no snapshot made"; exit 1; }
   log "bootstrap done. Modules of the merged libraries build on demand at first use (slow at first); for the full warm-up run: systemctl start lts-prebuild (hours, low priority)"
 }
 
@@ -180,4 +219,7 @@ check() {
   c "caddy active"                "systemctl is-active caddy"
   return $bad
 }
-case ${1:-} in base) base;; toolchain) toolchain;; bootstrap) bootstrap;; finish) finish;; check) check;; *) sed -n 2,12p "$0"; exit 2;; esac
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+  case ${1:-} in base) base;; toolchain) toolchain;; bootstrap) bootstrap;; finish) finish;; check) check;; *) sed -n 2,12p "$0"; exit 2;; esac
+fi

@@ -1,0 +1,16 @@
+#!/bin/bash
+# First on PATH for lts-check, lts-prebuild and leanfastd's loop (start.sh RUNPATH). On the VM the gateway's files
+# (/srv/lts/api: keys.json, lts.db) belong to another user (ltsapi, 700); here every process is uid 1000, so each
+# sandbox the unchanged scripts make (`bwrap ... --ro-bind / / ...`) also gets an empty tmpfs over /srv/lts/api,
+# placed right after the root bind (a mount before it would be covered by it). A call without `--ro-bind / /`
+# is refused: nothing runs without the mask.
+REAL=${LTS_REAL_BWRAP:-/usr/bin/bwrap}
+out=(); done=0
+while [ $# -gt 0 ]; do
+  if (( !done )) && [ "$1" = --ro-bind ] && [ "${2-}" = / ] && [ "${3-}" = / ]; then
+    out+=(--ro-bind / / --tmpfs /srv/lts/api); shift 3; done=1; continue
+  fi
+  out+=("$1"); shift
+done
+(( done )) || { echo "bwrap (lts-space): refused, no '--ro-bind / /' to mask /srv/lts/api after" >&2; exit 125; }
+exec "$REAL" "${out[@]}"

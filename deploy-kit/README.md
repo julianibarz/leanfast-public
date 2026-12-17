@@ -22,7 +22,8 @@ Status, 2026-12-15:
   a full prebuild (`systemctl start lts-prebuild`) takes about a day.
 - `parity_checksh` includes main's tools/check.sh 403ed63a (reviewed 2026-12-17: only the INSERT list separator
   changed; lts-check unaffected).
-- `hf-space/` is not production-ready yet (see its README).
+- `hf-space/`: reviewed (Codex + Antigravity, 3 rounds, 2026-12-17): no critical/high issues left. It refuses to
+  start unless the runtime allows the sandbox (user namespaces, unshare) and swap is off; only a real deploy tells.
 - This does not run as is in a container without root and systemd, such as a Hugging Face Space. It also uses bubblewrap
   (user namespaces), sudo, systemd memory scopes and about 80 GB of persistent disk.
 - `hetzner/swarm.pub` is a placeholder. The key put there gets passwordless sudo on the machine.

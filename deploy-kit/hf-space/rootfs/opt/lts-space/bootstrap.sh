@@ -32,15 +32,21 @@ if [ ! -f /srv/lts/oma.git/HEAD ]; then
   # (/srv/lts/oma.git is an empty dir of lts's in root's /srv/lts: filled, not replaced)
   (shopt -s dotglob; mv "$t/oma.git"/* /srv/lts/oma.git/); rm -rf "$t"
 fi
-# The first snapshot is `git archive` of main's tools/ data/ statements/ reductions/ (~90k files): in a blob-less repo,
-# git archive would fetch them one by one. A sparse checkout fetches them in one batch first (then goes; the blobs stay).
-if [ ! -L $S/fcmain ]; then
+# A snapshot is `git archive` of main's tools/ data/ statements/ reductions/ (~90k files): in a blob-less repo,
+# git archive would fetch them one by one. A sparse checkout fetches the missing ones in one batch first (then goes;
+# the blobs stay). Also on a start from an image whose snapshot is weeks old: main is fetched first, so the batch
+# holds everything added since.
+if [ -L $S/fcmain ]; then
+  timeout -k 10 600 git -c core.hooksPath=/dev/null -C /srv/lts/oma.git fetch -q origin || log "fetch of main failed: the image's snapshot serves until lts-fcsync catches up"
+fi
+if :; then
   W=$S/.omaprefetch; rm -rf "$W"; git -C /srv/lts/oma.git worktree prune
   log "prefetching main's tools/ data/ statements/ reductions/ blobs (one batch)"
-  git -C /srv/lts/oma.git worktree add -q --no-checkout --detach "$W" refs/heads/main
-  git -C "$W" sparse-checkout set --no-cone tools data statements reductions
-  git -c core.hooksPath=/dev/null -C "$W" checkout -q --detach refs/heads/main
-  git -C /srv/lts/oma.git worktree remove --force "$W"; git -C /srv/lts/oma.git worktree prune
+  if git -C /srv/lts/oma.git worktree add -q --no-checkout --detach "$W" refs/heads/main &&
+     git -C "$W" sparse-checkout set --no-cone tools data statements reductions &&
+     timeout -k 10 1200 git -c core.hooksPath=/dev/null -C "$W" checkout -q --detach refs/heads/main; then :
+  else log "prefetch failed (lts-fcsync fetches what is missing one by one)"; fi
+  rm -rf "$W"; git -C /srv/lts/oma.git worktree prune
 fi
 
 if [ -L $S/fcmain ] || [ -d $B/.lake ]; then log "workspace exists already ($(readlink $S/fcmain || echo $B))"
@@ -71,5 +77,6 @@ PY
 fi
 install -d -m 755 $S/snap
 log "snapshot of main (lts-fcsync)"
-/srv/lts/bin/lts-fcsync
+# (bounded: with a snapshot from the image the gateway starts anyway and the 2-minute lts-fcsync loop catches up)
+timeout -k 10 "${LTS_BOOT_SYNC_TIMEOUT_S:-900}" /srv/lts/bin/lts-fcsync || log "lts-fcsync failed or timed out (exit $?)"
 [ -L $S/fcmain ] && log "fcmain -> $(readlink $S/fcmain)" || { log "no snapshot made"; exit 1; }
