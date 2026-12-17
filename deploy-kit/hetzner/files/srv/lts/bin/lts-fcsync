@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# Refresh the merged libraries (OMAStatements, OMAReductions) and main's tools/data from lefttosolve2/open-math-agents
+# main, the way tools/check.sh copy_library names them (S_/R_ + non-alnum -> _). Runs as lts (systemd timer, every 2 min)
+# and from lts-check (an oma_commit newer than ours, an imported module not here yet).
+#
+# Two layouts (see PINNING.md):
+# Everything it writes is in lts's state dir S: /srv/lts/state when it exists, else /srv/lts (older layouts).
+# - snapshots (when S/snap exists): each main commit gets an immutable workspace S/snap/<commit>
+#   (Lake project + main's tools/data/statements/reductions in .oma/), made from the current one by hardlinks
+#   (sources and build outputs: no copy, no rebuild of unchanged modules) and lts-snap update; then S/fcmain
+#   and S/omamain (symlinks) are flipped to it by rename. A check resolves the symlink once and holds
+#   <snap>/.lts/use.lock shared for its whole run; a snapshot nobody holds is removed (after its newly built modules
+#   are linked into the current one, where valid). Builds lock <snap>/.lts/build.lock (one Lake per workspace).
+#   A new main commit whose tools/ data/ statements/ reductions/ trees are those of the current snapshot's commit
+#   (most commits on main only add proofs/) gets no snapshot: its snapshot would be the current one, byte for byte;
+#   lts-check runs a check asking for that commit on the current snapshot (env_commit the commit, snapshot_commit ours).
+# - legacy (no S/snap): S/fcmain and the omamain worktree are updated in place (checks are not pinned).
+# LTS_FCSYNC_NEED=<commit> (lts-check, for an oma_commit): no fetch when main already has it; no new snapshot when the
+# current one (made meanwhile by another run, say) contains it or has its trees.
+set -euo pipefail
+umask 022
+# (LTS_ROOT: tests only)
+R=${LTS_ROOT:-/srv/lts}
+S=$R; [ -d "$R/state" ] && S=$R/state
+REPO=$R/oma.git FCM=$S/fcmain SNAP=$S/snap
+HERE=$(dirname "$(readlink -f "$0")")
+G=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$REPO")
+GNL=(env GIT_NO_LAZY_FETCH=1 "${G[@]}")
+NEED=${LTS_FCSYNC_NEED:-}; [[ $NEED =~ ^[0-9a-fA-F]{7,64}$ ]] || NEED=''
+# on_main C: commit C is local and on main
+on_main() { local c; c=$("${GNL[@]}" rev-parse -q --verify "$1^{commit}" 2>/dev/null) && "${GNL[@]}" merge-base --is-ancestor "$c" refs/heads/main 2>/dev/null; }
+# trees C: the four trees a snapshot is made of
+trees() { "${GNL[@]}" ls-tree "$1" -- tools data statements reductions; }
+# same_trees A B: both readable and equal
+same_trees() { local a b; a=$(trees "$1" 2>/dev/null) && b=$(trees "$2" 2>/dev/null) && [[ $a == "$b" ]]; }
+# Retention sweep, every 10 min at most (review r6, 8): a job's work dir and its content-addressed copy (work/c/<sha>)
+# hold the submitted file; lts-check removes them at exit, lts-kill and the gateway after a kill or a checker that died
+# without a verdict, and the next check sweeps dirs whose process is gone. This sweep also covers an idle server: a
+# work dir whose pid is dead (or that has none) and is over 1 min old, a want file of such a job, a content copy whose
+# lock nobody holds (over 1 min old). (lts-check runs as lts too.)
+sweep_work() { local W=$S/work d op l id
+  [ -d "$W" ] || return 0
+  for d in "$W"/j_*; do
+    [ -d "$d" ] || continue; op=$(cat "$d/pid" 2>/dev/null)
+    if [[ $op =~ ^[0-9]+$ ]] && kill -0 "$op" 2>/dev/null; then continue; fi
+    [ -n "$(find "$d" -maxdepth 0 -mmin +1)" ] && rm -rf "$d" && echo "swept work dir ${d##*/}"
+  done
+  for l in "$S"/fcwant/j_*; do
+    [ -e "$l" ] || continue; id=${l##*/}; [[ $id =~ ^j_[0-9a-f]{24}$ ]] || continue
+    [ -d "$W/$id" ] || rm -f "$l"
+  done
+  if [ -d "$W/c" ]; then
+    # shellcheck disable=SC2094  # the lock file is only opened for its flock
+    find "$W/c" -maxdepth 1 -name '*.lock' -mmin +1 2>/dev/null | while read -r l; do
+      ( flock -xn 8 && rm -rf "${l%.lock}" "$l" && echo "swept content copy ${l##*/}" ) 8>>"$l"; done
+    # a copy without its lock file (cannot happen in lts-check's order; for safety) over 10 min old
+    find "$W/c" -mindepth 1 -maxdepth 1 -type d -mmin +10 2>/dev/null | while read -r d; do
+      [ -e "$d.lock" ] || { rm -rf "$d" && echo "swept content copy ${d##*/} (no lock)"; }; done
+  fi; }
+if [ -z "$(find "$S/.worksweep" -mmin -10 2>/dev/null)" ]; then touch "$S/.worksweep"; sweep_work || true; fi
+# fetch outside the locks (a slow GitHub fetch must not hold up checks)
+# fetch_main S: one fetch of main, cut at S s (120 at most); logs how long it took (the timer's go to the journal);
+# stamps $REPO/fetch.last when it ends, success or not (a check that waited on the lock skips a fetch that just ran)
+fetch_main() { local t0=$SECONDS rc=0 s=${1:-120}; (( s > 120 )) && s=120
+  timeout -k 5 "$s" "${G[@]}" fetch -q origin || rc=$?
+  touch "$REPO/fetch.last" 2>/dev/null || true
+  echo "fetch: exit $rc in $(( SECONDS - t0 )) s${NEED:+ (need $NEED)}" >&2; return "$rc"; }
+# fetched_recently: a fetch (anyone's) ended less than 10 s ago
+fetched_recently() { local m; m=$(stat -c %Y "$REPO/fetch.last" 2>/dev/null) && (( $(date +%s) - m < 10 )); }
+if [[ -n $NEED ]] && on_main "$NEED"; then :
+elif [[ -n $NEED ]]; then
+  # A check asking for a main commit we lack (pushed seconds ago): it waits for a fetch in flight (the timer's) instead
+  # of giving up, looks again after it, and fetches itself only when no fetch ended in the last 10 s; GitHub may lag a
+  # push by seconds, so it looks again after 3, 6, 12, 24, ... s until LTS_FCSYNC_NEED_WAIT (s; lts-check passes its
+  # budget, 240 by default) would run out before the next look: then exit 75 (lts-check: "sync busy"). Never a fetch
+  # storm: one fetch at a time on this VM, none within 10 s of another, and a growing pause between a check's looks.
+  nw=${LTS_FCSYNC_NEED_WAIT:-240}; [[ $nw =~ ^[0-9]{1,5}$ ]] || nw=240; end=$(( SECONDS + 10#$nw )); pause=3
+  busy() { echo "fetch busy or slow: $NEED not on main after $nw s" >&2; exit 75; }
+  exec 4>>"$REPO/fetch.lock"
+  while :; do
+    left=$(( end - SECONDS ))
+    (( left >= 2 )) && flock -w "$left" 4 || busy
+    if on_main "$NEED"; then flock -u 4; break; fi
+    left=$(( end - SECONDS ))
+    if ! fetched_recently && (( left >= 2 )); then fetch_main "$left" || true; fi
+    flock -u 4
+    on_main "$NEED" && break
+    (( end - SECONDS > pause + 2 )) || busy
+    sleep "$pause"; pause=$(( pause * 2 ))
+  done
+  exec 4>&-
+else
+  exec 4>>"$REPO/fetch.lock"
+  if flock -w 5 4; then fetch_main 120 || echo "fetch failed; using the last main" >&2; flock -u 4
+  else echo "fetch busy; using the last main" >&2; fi
+  exec 4>&-
+fi
+# LTS_FCSYNC_LOCK_WAIT=S (set by lts-check, which has a time budget): give up after S s waiting for the lock
+# (exit 75, nothing changed) instead of waiting as long as it takes (the timer)
+lock() { if [[ ${LTS_FCSYNC_LOCK_WAIT:-} =~ ^[0-9]+$ ]]; then flock -w "$LTS_FCSYNC_LOCK_WAIT" "$1" || exit 75; else flock "$1"; fi; }
+
+if [ ! -d "$SNAP" ]; then
+  # ---- legacy layout: in place, under the build lock ----
+  exec 9>"$S/fcmain.lock"; lock 9
+  main=$("${G[@]}" rev-parse refs/heads/main)
+  [ "$(cat "$FCM/.oma-main" 2>/dev/null)" = "$main" ] && [ -e "$S/omamain/.git" ] && exit 0
+  "${G[@]}" archive --format=tar "$main" statements reductions | python3 -I -c '
+import os, re, sys, tarfile
+root = sys.argv[1]
+seen = {"OMAStatements": 0, "OMAReductions": 0}
+t = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
+for m in t:
+    if not m.isfile() or not m.name.endswith(".lean"): continue
+    d, base = os.path.split(m.name)
+    if "/" in d: continue
+    lib, pre = {"statements": ("OMAStatements", "S_"), "reductions": ("OMAReductions", "R_")}.get(d, (None, None))
+    if not lib: continue
+    data = t.extractfile(m).read()
+    dst = os.path.join(root, lib, pre + re.sub(r"[^A-Za-z0-9]", "_", base[:-5]) + ".lean")
+    try:
+        if open(dst, "rb").read() == data: seen[lib] += 1; continue
+    except FileNotFoundError: pass
+    tmp = dst + ".tmp"
+    with open(tmp, "wb") as f: f.write(data)
+    os.replace(tmp, dst); seen[lib] += 1
+print(seen)
+' "$FCM"
+  # main's tools/ and data/ (+ statements, reductions) for tools/lint.py, at the same commit
+  OM=$S/omamain
+  if [ ! -e "$OM/.git" ]; then
+    "${G[@]}" worktree prune; "${G[@]}" worktree add -q --detach --no-checkout "$OM" "$main"
+    git -c core.hooksPath=/dev/null -C "$OM" sparse-checkout set tools data statements reductions
+  fi
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$OM" checkout -q -f --detach "$main"
+  echo "$main" > "$FCM/.oma-main"
+  exit 0
+fi
+
+# ---- snapshots ----
+exec 8>"$S/fcsync.lock"; lock 8
+main=$("${G[@]}" rev-parse refs/heads/main)
+[[ $main =~ ^[0-9a-f]{40}$ ]] || { echo "bad main: $main" >&2; exit 1; }
+# migration from the legacy layout (once; see PINNING.md): the in-place workspace becomes the base of the first
+# snapshot, the omamain worktree is set aside
+if [ -d "$FCM" ] && [ ! -L "$FCM" ]; then mv -T "$FCM" "$S/fcmain.base"; fi
+if [ -d "$S/omamain" ] && [ ! -L "$S/omamain" ]; then mv -T "$S/omamain" "$S/omamain.legacy.$(date +%s)"; fi
+if [ -L "$FCM" ]; then CUR=$(readlink -f "$FCM"); else CUR=$S/fcmain.base; fi
+[ -d "$CUR/.lake" ] || { echo "no workspace at $CUR" >&2; exit 1; }
+# flip NAME TARGET: point S/NAME at TARGET by renaming a new symlink over it (atomic)
+flip() { ln -sfn "$2" "$S/.$1.new" && mv -Tf "$S/.$1.new" "$S/$1"; }
+NEW=$SNAP/$main
+# the current snapshot's commit, when it is one (not the legacy base)
+CURC=''; [[ ${CUR%/*} == "$SNAP" && -e $CUR/.lts/ready ]] && CURC=$(cat "$CUR/.oma-main" 2>/dev/null) || true
+[[ $CURC =~ ^[0-9a-f]{40}$ && $CURC == "${CUR##*/}" ]] || CURC=''
+if [[ -n $CURC && $CUR != "$NEW" ]]; then
+  # what lts-check asked for is there already (another run made it meanwhile): nothing to make
+  if [[ -n $NEED ]] && on_main "$NEED" && { "${GNL[@]}" merge-base --is-ancestor "$NEED^{commit}" "$CURC" 2>/dev/null ||
+                                            same_trees "$NEED^{commit}" "$CURC"; }; then
+    NEW=$CUR; echo "current snapshot $CURC serves $NEED"
+  # main moved without changing what a snapshot holds: the current snapshot stands for it
+  elif same_trees "$main" "$CURC"; then
+    NEW=$CUR; echo "main $main: same trees as snapshot $CURC, no new snapshot"
+  fi
+fi
+if [ "$CUR" != "$NEW" ]; then
+  if [ ! -e "$NEW/.lts/ready" ]; then
+    # leftovers of an interrupted run (we hold the lock; a dir without .lts/ready was never used)
+    rm -rf "$SNAP"/.new.* "$NEW"
+    T=$SNAP/.new.$main; mkdir "$T"
+    t0=$(date +%s)
+    # sources and build outputs: hardlinks (shared, read-only); small files and Lake's config: copies.
+    # The build tree of a snapshot (r5): only its complete, frozen (read-only) modules are linked (lts-snap seed), never
+    # a file Lake may be writing: we do not hold CUR's build lock, and a check or prebuild unit may be building there.
+    # What CUR built itself comes over by the harvest below, under both build locks. (The legacy base, the first
+    # snapshot's source, is used by no Lake: linked whole.)
+    for e in "$CUR"/* "$CUR"/.[!.]*; do
+      [ -e "$e" ] || [ -L "$e" ] || continue
+      n=${e##*/}
+      case $n in
+        .lts|.oma-main|.git) ;;
+        .lake) mkdir "$T/.lake"
+               for l in "$e"/* "$e"/.[!.]*; do
+                 [ -e "$l" ] || [ -L "$l" ] || continue
+                 if [ "${l##*/}" = build ] && [[ -n $CURC ]]; then python3 -I "$HERE/lts-snap" seed "$CUR" "$T" > "$T.seed"
+                 elif [ "${l##*/}" = build ]; then cp -al "$l" "$T/.lake/build"
+                 elif [ -d "$l" ] && [ ! -L "$l" ] && [ "${l##*/}" = packages ]; then ln -s "$(readlink -f "$l")" "$T/.lake/packages"
+                 else cp -a "$l" "$T/.lake/"; fi
+               done;;
+        *) if [ -d "$e" ] && [ ! -L "$e" ]; then cp -al "$e" "$T/$n"; else cp -a "$e" "$T/"; fi;;
+      esac
+    done
+    mkdir -p "$T/.oma" "$T/.lake/build"
+    have=(); for d in tools data statements reductions; do
+      [ -n "$("${G[@]}" ls-tree "$main" -- "$d")" ] && have+=("$d"); done
+    # (set -e, pipefail: a failed archive or update stops the run before the flip; the .new dir goes next run)
+    "${G[@]}" archive --format=tar "$main" "${have[@]}" | python3 -I "$HERE/lts-snap" update "$T" > "$T.stats"
+    # every shared file read-only (Lake rewrites some outputs in place; a rebuild must fail, never write through a link)
+    find "$T" -path "$T/.lake/config" -prune -o -path "$T/.lake/packages" -prune -o -type f -perm /222 -exec chmod a-w {} +
+    mkdir "$T/.lts"; : > "$T/.lts/use.lock"; : > "$T/.lts/build.lock"; chmod 644 "$T/.lts/use.lock" "$T/.lts/build.lock"
+    echo "$main" > "$T/.oma-main"
+    # (review r6, 3) the catalog's formal-conjectures commit against the workspace's (root's /srv/lts/fc_rev): a catalog
+    # that moved FC makes lts-check fault every check on this snapshot until FC is rebuilt (by hand). Said loudly.
+    fcwant=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["meta"]["upstreamCommit"])' "$T/.oma/data/catalog.json" 2>/dev/null || echo unreadable)
+    fchave=$(tr -d '[:space:]' < "$R/fc_rev" 2>/dev/null || echo unset)
+    if [[ $fcwant != "$fchave" ]]; then
+      echo "FORMAL-CONJECTURES REVISION CHANGE: main $main's catalog wants $fcwant, the workspace is at $fchave: every check faults until formal-conjectures is rebuilt" >&2
+      echo "$main $fcwant $fchave" > "$S/fc_mismatch"
+    else rm -f "$S/fc_mismatch"; fi
+    : > "$T/.lts/ready"
+    mv -T "$T" "$NEW"
+    echo "snapshot $main from ${CUR##*/} in $(( $(date +%s) - t0 )) s: $(cat "$T.stats")${CURC:+ seed: $(cat "$T.seed" 2>/dev/null)}"; rm -f "$T.stats" "$T.seed"
+  fi
+  flip fcmain "$NEW"; flip omamain "$NEW/.oma"
+fi
+
+# ---- harvest and garbage collection: every snapshot but the current one ----
+CUR=$NEW
+# (the current snapshot's build lock first, then the old one's, always in that order; the current one busy for 10 s:
+# no more harvests this run, rather than one more 10 s wait per old snapshot)
+curbusy=0
+for O in "$SNAP"/*; do
+  [ -d "$O" ] && [ "$O" != "$CUR" ] || continue
+  [[ ${O##*/} =~ ^[0-9a-f]{40}$ ]] || continue
+  # modules it built after it was made, into the current one, under BOTH build locks: no Lake in the current one, and
+  # none in the old one (a check or prebuild unit pinned to it may still be building there: the harvest makes the
+  # files it links read-only, and must not do that, nor take a module, while a Lake is writing in it). A busy lock
+  # (a long build in the old one) only defers the harvest to a later run.
+  harvested=0
+  if [ -e "$O/.lts/ready" ] && (( ! curbusy )); then
+    exec 7>>"$CUR/.lts/build.lock" 5>>"$O/.lts/build.lock"
+    if ! flock -w 10 7; then curbusy=1
+    elif flock -w 10 5; then
+      python3 -I "$HERE/lts-snap" harvest "$O" "$CUR" >/dev/null && harvested=1
+    fi
+    exec 7>&- 5>&-
+  fi
+  # remove it when no check holds it; keep it for the next run when it could not be harvested (unless 2 h old)
+  if (( ! harvested )) && [ -e "$O/.lts/ready" ] && [ -n "$(find "$O/.lts/ready" -mmin -120)" ]; then continue; fi
+  if [ -e "$O/.lts/use.lock" ]; then exec 6<"$O/.lts/use.lock"; else exec 6</dev/null; fi
+  if flock -xn 6; then
+    rm -f "$O/.lts/ready"; mv -T "$O" "$SNAP/.trash.${O##*/}.$$"
+    exec 6<&-
+    echo "removed snapshot ${O##*/}"
+  else
+    exec 6<&-
+  fi
+done
+# (an interrupted run's leftovers: never used, we hold the lock)
+rm -rf "$SNAP"/.new.*
+# deleting a snapshot's ~0.5 M entries takes seconds: after the lock (a concurrent run may delete the same: no error)
+flock -u 8
+rm -rf "$SNAP"/.trash.* 2>/dev/null || true
+exit 0

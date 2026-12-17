@@ -1,0 +1,18 @@
+#!/bin/bash
+# NO-SANDBOX MODE ONLY (LTS_ALLOW_NO_SANDBOX=1, put first in PATH by start.sh when bubblewrap cannot make namespaces).
+# Stands in for bwrap in lts-check and lts-prebuild: drops the sandbox options and runs the command, in --chdir's
+# directory. NOTHING is isolated: no private network, no read-only root, no hidden audit key. See README, Security.
+# Options used by those scripts: --unshare-all --die-with-parent --new-session (no argument), --tmpfs --dev --proc
+# --chdir (one), --ro-bind --bind (two), then an optional `--`.
+dir=
+while [ $# -gt 0 ]; do case $1 in
+  --unshare-all|--die-with-parent|--new-session) shift;;
+  --tmpfs|--dev|--proc) shift 2;;
+  --chdir) dir=$2; shift 2;;
+  --ro-bind|--bind) shift 3;;
+  --) shift; break;;
+  --*) echo "bwrap (no-sandbox shim): unsupported option $1" >&2; exit 1;;
+  *) break;; esac; done
+[ $# -gt 0 ] || { echo "bwrap (no-sandbox shim): no command" >&2; exit 1; }
+if [ -n "$dir" ]; then cd "$dir" || exit 1; fi
+exec "$@"

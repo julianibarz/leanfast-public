@@ -1,0 +1,23 @@
+[Unit]
+Description=lefttosolve.com checking API (lts-api)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ltsapi
+Group=ltsapi
+UMask=0077
+Environment=LTS_LISTEN=127.0.0.1:8080
+Environment=LTS_DATA=/srv/lts/api
+Environment="LTS_CHECK=/usr/bin/sudo -n -u lts /srv/lts/bin/lts-check"
+Environment="LTS_KILL=/usr/bin/sudo -n -u lts /srv/lts/bin/lts-kill"
+Environment=LTS_WORKERS=9
+Environment=LTS_TIMEOUT_S=3600
+Environment=LTS_MAX_QUEUED=20000
+ExecStart=/srv/lts/bin/lts-api
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

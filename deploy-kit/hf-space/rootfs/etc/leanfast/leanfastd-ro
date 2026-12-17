@@ -1,0 +1,4 @@
+#!/bin/bash
+# leanfastd with --require-read-only-config (bin/leanfastd-run cannot pass serve flags)
+export LEANFAST_LOCAL=/etc/leanfast
+exec /opt/leanfast/0.2.0-rc9w-lake-noret/bin/leanfastd "$@" --require-read-only-config

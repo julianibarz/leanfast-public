@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# lts-state-migrate (root; harden-users.sh runs it): everything lts writes moves under lts's own state dir
+# /srv/lts/state; /srv/lts itself, bin/ and the configuration files (leanfast_rel, opts_engine, parity_checksh,
+# lean_path_fcmain) become root's alone (lts-check trusts a configuration file only then), and root-owned links keep
+# the old paths working (/srv/lts/fcmain -> state/fcmain, omamain, work, fcwant: lean_path_fcmain, lts-helper-copy,
+# lts-prebuild-feed and leanfastd.service name them; and the locks, logs and lists: fcmain.lock (an older
+# lts-helper-copy), prebuild.{log,skip,heavy,unit.log} (anyone tailing the old paths, and the scripts of
+# origin/lts-want-fix, which then run unchanged: see lts-state-rollback).
+#   sudo /srv/lts/bin/lts-state-migrate
+# Quiesce first (systemctl stop lts-fcsync.timer lts-prebuild-feed.timer lts-prebuild-queued lts-prebuild lts-api; no
+# /srv/lts/work/j_*): a check running during
+# the move faults. Idempotent: a second run changes nothing. Moves are renames (same filesystem: instant, the
+# snapshots' hardlinks are kept). LTS_ROOT, LTS_USER: tests only.
+#   lts writes                     where                    from (older layouts)
+#   snap/<commit>/                 state/snap               /srv/lts/snap (the snapshot layout of 49f5957)
+#   fcmain, omamain (flip links)   state/fcmain, omamain    /srv/lts/fcmain, omamain (links into /srv/lts/snap,
+#                                                           or the legacy in-place dir and worktree)
+#   work/, fcwant/                 state/work, fcwant       /srv/lts/work, fcwant
+#   fcsync.lock, fcmain.lock, prebuild.log, prebuild.skip, prebuild.heavy, prebuild.unit.log (lts-prebuild of 10c98c8)
+#                                  state/...                /srv/lts/...
+#   audit.key                      state/audit.key          /srv/lts/audit.key is removed: lts-check makes a new key
+#                                                           (leanfast's cache misses once for every file)
+# Left where they are: oma.git (lts's, its contents only), api/ (ltsapi's), fcmain.base and omamain.legacy.* (left by
+# the snapshot migration; snapshots may link .lake/packages into fcmain.base: delete them as PINNING.md says).
+set -euo pipefail
+R=${LTS_ROOT:-/srv/lts} U=${LTS_USER:-lts}
+S=$R/state
+say() { echo "lts-state-migrate: $*"; }
+[ -d "$R" ] || { echo "no $R" >&2; exit 1; }
+# (root works in a dir lts writes: what lts makes there is made as lts, and a symlink is never followed as root)
+asu() { runuser -u "$U" -- "$@"; }
+[ ! -L "$S" ] || { echo "$S is a symlink: resolve by hand" >&2; exit 1; }
+install -d -o "$U" -g "$U" -m 755 "$S"
+# the old layout's own links (/srv/lts/fcmain -> /srv/lts/snap/<c>): the snapshot they name, before snap/ moves
+oldsnap=''
+if [ -L "$R/fcmain" ]; then
+  t=$(readlink "$R/fcmain")
+  if [[ $t =~ ^"$R"/snap/([0-9a-f]{40})$ ]]; then oldsnap=${BASH_REMATCH[1]}; fi
+fi
+# (LINKS: the files lts writes that keep a root-owned link at their old path; lts-state-rollback uses the same list)
+LINKS=(fcsync.lock fcmain.lock prebuild.log prebuild.skip prebuild.heavy prebuild.unit.log)
+for n in snap work fcwant "${LINKS[@]}"; do
+  if [ -e "$R/$n" ] && [ ! -L "$R/$n" ]; then
+    if [ -e "$S/$n" ]; then echo "both $R/$n and $S/$n exist: resolve by hand" >&2; exit 1; fi
+    mv -T "$R/$n" "$S/$n"; say "moved $n"
+  fi
+done
+asu mkdir -p "$S/work" "$S/fcwant"; asu chmod 700 "$S/work"
+if [[ -n $oldsnap ]]; then
+  # snapshot layout: the flip links name the moved snapshot
+  [ -e "$S/snap/$oldsnap/.lts/ready" ] || { echo "snapshot $oldsnap is not in $S/snap" >&2; exit 1; }
+  ln -sfn "$S/snap/$oldsnap" "$S/.fcmain.new" && mv -Tf "$S/.fcmain.new" "$S/fcmain"
+  ln -sfn "$S/snap/$oldsnap/.oma" "$S/.omamain.new" && mv -Tf "$S/.omamain.new" "$S/omamain"
+  chown -h "$U:$U" "$S/fcmain" "$S/omamain"
+  rm -f "$R/fcmain" "$R/omamain"; say "flip links now in $S, on snapshot $oldsnap"
+elif [ -d "$R/fcmain" ] && [ ! -L "$R/fcmain" ]; then
+  # legacy layout: the in-place workspace and main's worktree move as they are (git told where the worktree went)
+  [ ! -e "$S/fcmain" ] || { echo "both $R/fcmain and $S/fcmain exist" >&2; exit 1; }
+  mv -T "$R/fcmain" "$S/fcmain"; say "moved the legacy fcmain"
+  if [ -d "$R/omamain" ] && [ ! -L "$R/omamain" ]; then
+    mv -T "$R/omamain" "$S/omamain"
+    runuser -u "$U" -- git -C "$R/oma.git" worktree repair "$S/omamain" || say "worktree repair failed: lts-fcsync makes a new one"
+    say "moved the legacy omamain worktree"
+  fi
+fi
+# the old paths, root's links into the state dir (a file's target is made, lts's, so that it exists)
+for n in "${LINKS[@]}"; do
+  [ -e "$S/$n" ] || [ -L "$S/$n" ] || asu touch "$S/$n"
+done
+for n in fcmain omamain work fcwant "${LINKS[@]}"; do
+  if [ -L "$R/$n" ] && [ "$(readlink "$R/$n")" = "state/$n" ]; then continue; fi
+  if [ -e "$R/$n" ] || [ -L "$R/$n" ]; then echo "$R/$n is still there: resolve by hand" >&2; exit 1; fi
+  ln -s "state/$n" "$R/$n"; chown -h root:root "$R/$n"
+done
+rm -f "$R/audit.key" "$R/audit_allow_bare" "$R/.fcmain.new" "$R/.omamain.new"
+# root's alone: /srv/lts, bin/, the configuration
+chown root:root "$R"; chmod 755 "$R"; chmod -t "$R"
+if [ -d "$R/bin" ]; then chown -R root:root "$R/bin"; chmod -R go-w "$R/bin"; fi
+for f in leanfast_rel opts_engine parity_checksh lean_path_fcmain; do
+  if [ -L "$R/$f" ]; then echo "$R/$f is a symlink: lts-check will not trust it; replace it with a file" >&2
+  elif [ -e "$R/$f" ]; then chown root:root "$R/$f"; chmod 644 "$R/$f"; fi
+done
+say "done: $(stat -c '%U:%G %a' "$R") $R; state $(stat -c '%U:%G %a' "$S")"

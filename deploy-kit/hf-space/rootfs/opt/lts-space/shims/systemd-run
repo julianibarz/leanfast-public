@@ -1,0 +1,16 @@
+#!/bin/bash
+# For lts-prebuild-feed only: its `systemd-run --unit lts-prebuild-queued ... -p StandardInput=file:LIST lts-prebuild
+# queued` becomes a direct, low-priority run of the command with LIST on stdin (no unit, no cgroup memory cap:
+# lts-prebuild pauses and kills its own lake build on low available memory). User/Group: we are lts already.
+in=
+while [ $# -gt 0 ]; do case $1 in
+  --quiet|--collect|--scope|--wait) shift;;
+  --unit) shift 2;;
+  --unit=*) shift;;
+  -p) case $2 in StandardInput=file:*) in=${2#StandardInput=file:};; esac; shift 2;;
+  --) shift; break;;
+  -*) echo "systemd-run shim: unsupported option $1" >&2; exit 1;;
+  *) break;; esac; done
+IONICE=(); ionice -c3 true 2>/dev/null && IONICE=(ionice -c3)
+if [ -n "$in" ]; then exec nice -n 19 "${IONICE[@]}" "$@" < "$in"; fi
+exec nice -n 19 "${IONICE[@]}" "$@"

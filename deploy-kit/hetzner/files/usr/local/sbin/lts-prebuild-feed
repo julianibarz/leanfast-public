@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# root, every minute (lts-prebuild-feed.timer): modules imported by queued gateway jobs -> lts-prebuild queued, low priority
+# Paths: lts's state dir /srv/lts/state when it exists (lts-state-migrate), else /srv/lts (the legacy layout). The
+# workspace is what the flip link fcmain names: in the snapshot layout a link lts controls, so it is resolved here and
+# used only if it is a snapshot dir under the state dir (snap/<commit>), and the sweep below runs as lts: root never
+# deletes through a path lts can swap. LTS_ROOT, LTS_USER, LTS_RUN: tests only.
+set -uo pipefail
+R=${LTS_ROOT:-/srv/lts} U=${LTS_USER:-lts} RUN=${LTS_RUN:-/run}
+ST=$R; [ -d "$R/state" ] && [ ! -L "$R/state" ] && ST=$R/state
+log() { echo "lts-prebuild-feed: $*" >&2; }
+fcm=''
+if [ -L "$ST/fcmain" ]; then
+  s=$(readlink -f "$ST/fcmain")
+  if [[ $s =~ ^"$ST"/snap/[0-9a-f]{40}$ ]] && [ -d "$s" ]; then fcm=$s; else log "fcmain names ${s:-nothing}, not a snapshot in $ST/snap: no sweep"; fi
+elif [ -d "$ST/fcmain" ]; then
+  fcm=$ST/fcmain
+fi
+# lake leaves a ~5 MB <module>.setup.json beside each built module (the import list for that lean run); it is not
+# needed once the module's .trace exists (lake does not rebuild without it), and 60k of them would fill the disk.
+# (as lts, who wrote them: lts-prebuild and lts-check build as lts)
+sweep='fcm=$1
+find "$fcm/.lake/build/ir/OMAStatements" "$fcm/.lake/build/ir/OMAReductions" -maxdepth 1 -name "*.setup.json" -mmin +5 2>/dev/null |
+  while read -r f; do m=${f#"$fcm"/.lake/build/ir/}; t=$fcm/.lake/build/lib/lean/${m%.setup.json}.trace
+    [ -s "$t" ] && [ "$t" -nt "$f" ] && rm -f "$f"; done; exit 0'
+if [[ -n $fcm ]]; then
+  if [ "$(id -un)" = "$U" ]; then bash -c "$sweep" _ "$fcm"; else runuser -u "$U" -- bash -c "$sweep" _ "$fcm"; fi
+fi
+systemctl is-active -q lts-prebuild-queued && exit 0
+mods=$(sqlite3 -readonly "$R/api/lts.db" "SELECT content FROM jobs WHERE state='queued' ORDER BY created LIMIT 200" |
+  sed -nE 's/^[[:space:]]*import[[:space:]]+((OMAStatements|OMAReductions)\.[A-Za-z0-9_]+)[[:space:]]*$/\1/p' | sort -u)
+[ -n "$mods" ] || exit 0
+printf '%s\n' "$mods" > "$RUN/lts-prebuild-queued.list"
+exec systemd-run --quiet --unit lts-prebuild-queued --collect -p User="$U" -p Group="$U" -p Nice=19 -p IOSchedulingClass=idle \
+  -p CPUWeight=10 -p MemoryMax=16G -p MemorySwapMax=0 -p StandardInput=file:"$RUN/lts-prebuild-queued.list" \
+  "$R/bin/lts-prebuild" queued

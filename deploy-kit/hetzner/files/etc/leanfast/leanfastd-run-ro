@@ -1,0 +1,7 @@
+#!/bin/bash
+# bin/leanfastd-run of 0.2.0-rc9w-lake-noret with the server config under /etc/leanfast (root's) and the server started through leanfastd-ro
+REL=/opt/leanfast/0.2.0-rc9w-lake-noret; LOCAL=/etc/leanfast/0.2.0-rc9w-lake-noret
+[ ! -f "$REL/etc/release.env" ] || . "$REL/etc/release.env"
+. "$LOCAL/env"
+export LEANFAST_LOCAL=/etc/leanfast LF_ROOT="$LF_STATE" LF_SERVER=/etc/leanfast/leanfastd-ro
+exec bash "$REL/libexec/leanfastd-run.sh" "$LOCAL/leanfast.json"

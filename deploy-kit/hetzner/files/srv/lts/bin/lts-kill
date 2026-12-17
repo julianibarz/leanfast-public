@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Stop a running job's check (timeout or cancel): kill the lts-check process tree, then remove its work dir and its
+# content-addressed copy of the file (work/c/<sha256>).
+#   sudo -n -u lts lts-kill <job id>
+set -u
+ID="${1:-}"; [[ $ID =~ ^j_[0-9a-f]{24}$ ]] || exit 2
+# lts's state dir (see lts-check): /srv/lts/state when it exists, else /srv/lts
+ST=/srv/lts; [ -d /srv/lts/state ] && ST=/srv/lts/state
+W=$ST/work/$ID
+rm -f "$ST/fcwant/$ID"   # its module-build request (the prebuild yields while one exists)
+# Also run by the gateway after a checker that ended without a verdict (SIGKILL, OOM: its EXIT trap never ran), and
+# then only cleans up (review r6, 8): the process is gone, no sleep.
+kill_tree() { local c; kill -STOP "$1" 2>/dev/null; for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do kill_tree "$c"; done; kill -KILL "$1" 2>/dev/null; }
+pid=$(cat "$W/pid" 2>/dev/null)
+# (only lts-check of this job: its argument names the job id; a pid reused by another process is left alone)
+if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && grep -qaF "$ID" "/proc/$pid/cmdline" 2>/dev/null; then
+  kill_tree "$pid"; sleep 1; fi
+[ -d "$W" ] || exit 0
+# its content-addressed copy work/c/<sha256> (lts-check names it in $W/cd): the EXIT trap that removes it never ran.
+# Removed unless another job with the same file still holds its lock (that job's exit removes it). The name is a
+# sha256 checked here, so the path is always a direct child of work/c.
+h=$(cat "$W/cd" 2>/dev/null)
+if [[ $h =~ ^[0-9a-f]{64}$ ]]; then
+  CD=${W%/*}/c/$h
+  # shellcheck disable=SC2094  # the lock file is only opened for its flock
+  for _ in 1 2 3 4 5; do ( flock -xn 8 && rm -rf "$CD" "$CD.lock" ) 8>>"$CD.lock" && break; sleep 0.2; done
+fi
+rm -rf "$W"

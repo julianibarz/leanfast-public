@@ -1,0 +1,583 @@
+#!/usr/bin/python3 -I
+# lts-snap: the file work of lts-fcsync's per-commit snapshots (/srv/lts/snap/<commit>, see lts-fcsync and PINNING.md).
+#   lts-snap update DIR < tar     DIR (a hardlinked copy of the previous snapshot) becomes main's commit: the tar is
+#                                 `git archive <commit> tools data statements reductions`
+#   lts-snap harvest OLD CUR      link modules built in OLD after it was made into CUR, where they are valid (run by
+#                                 lts-fcsync under both snapshots' build locks: no Lake in either)
+#   lts-snap seed CUR NEW         NEW/.lake/build: CUR's complete, frozen modules only, hardlinked (r5: lts-fcsync makes
+#                                 a snapshot without CUR's build lock; nothing of CUR is changed)
+# A module's imports (r5) are read from its build's .trace (Lake's record) or else from a full parse of its header
+# (comments anywhere, `module`, `prelude`, `public`/`meta`/`all`); where that is not sure, the module is treated as
+# stale (update) or not linked (harvest).
+# Build outputs are shared between snapshots by hardlinks and are read-only (chmod a-w, by lts-fcsync): Lean writes
+# .olean by tmp+rename, but Lake writes .ilean/.hash/.trace in place (O_TRUNC), so a shared file must never be one Lake
+# rewrites. update therefore removes, in DIR only (unlink: the other snapshots keep their files), the outputs of every
+# module Lake could find out of date here: changed, new or removed sources and every module importing them
+# (transitively), modules without a complete build (no .trace), outputs without a source, and modules whose
+# workspace imports are not built. What stays is exactly what Lake calls up to date for DIR's sources (its trace hashes
+# sources and imports' traces, not paths or mtimes: tested with Lake 4.33.1), so Lake never rewrites a shared file.
+import json, os, re, stat, sys, tarfile
+
+LIBS = {"statements": ("OMAStatements", "S_"), "reductions": ("OMAReductions", "R_")}
+OMA_DIRS = ("tools", "data", "statements", "reductions")
+LIB_DIRS = {lib for lib, _ in LIBS.values()}
+IMPORT = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+(.*)$")
+
+
+def same_bytes(path, data):
+    try:
+        with open(path, "rb") as f:
+            return f.read() == data
+    except OSError:
+        return False
+
+
+def put(path, data, mode=0o644):
+    """write a NEW inode (tmp + rename): the old one may be shared with another snapshot"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".lts-tmp"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+ID_CHAR = "A-Za-z0-9_'!?\u00c0-\U0010ffff"
+SEG = "(?:«[^»\n]*»|[A-Za-z_\u00c0-\U0010ffff][" + ID_CHAR + "]*)"
+MOD_NAME = re.compile(SEG + "(?:\\." + SEG + ")*")
+KEYWORD = re.compile("(module|prelude|public|meta|import|all)(?![" + ID_CHAR + ".])")
+
+
+def header(text):
+    """(module names imported by a Lean file's header, sure). The header as Lean 4.33.1 parses it: whitespace (a tab is
+    an error), `--` and nested `/- -/` comments anywhere between tokens (also on an import's own line, before or after
+    it), an optional `module` then an optional `prelude`, then `[public] [meta] import [all] Name` commands, one name
+    each; anything else ends it. Checked against `lean --deps` (test/snap-lake.sh). sure is False where this reading
+    could differ from Lean's (a tab, a BOM, an unterminated comment, `import` without a name, a name not followed by
+    a space, a comment or the end, a doc comment `/--`/`/-!` that starts with `/--/`): the caller then fails closed."""
+    i, n, out, start = 0, len(text), [], True
+    if text.startswith("\ufeff"):
+        return out, False
+
+    def skip(i):
+        while i < n:
+            c = text[i]
+            if c in " \r\n":
+                i += 1
+            elif c == "\t":
+                return None
+            elif text.startswith("--", i):
+                j = text.find("\n", i)
+                i = n if j < 0 else j + 1
+            elif text.startswith("/-", i) and not text.startswith(("/--", "/-!"), i):
+                depth, i = 1, i + 2
+                while i < n and depth:
+                    if text.startswith("-/", i):
+                        depth, i = depth - 1, i + 2
+                    elif text.startswith("/-", i):
+                        depth, i = depth + 1, i + 2
+                    else:
+                        i += 1
+                if depth:
+                    return None
+            else:
+                break
+        return i
+
+    def kw(i, word):
+        m = KEYWORD.match(text, i)
+        return m.end() if m and m.group(1) == word else None
+
+    i = skip(i)
+    if i is None:
+        return out, False
+    if kw(i, "module") is not None:
+        i = skip(kw(i, "module"))
+    if i is not None and kw(i, "prelude") is not None:
+        i = skip(kw(i, "prelude"))
+    while True:
+        if i is None:
+            return out, False
+        if text.startswith("/--/", i):
+            return out, False
+        j = i
+        for word in ("public", "meta"):
+            e = kw(j, word)
+            if e is not None:
+                j = skip(e)
+                if j is None:
+                    return out, False
+        e = kw(j, "import")
+        if e is None:
+            return out, True   # the first command: the header ends here
+        j = skip(e)
+        if j is None:
+            return out, False
+        e = kw(j, "all")
+        if e is not None:
+            j = skip(e)
+            if j is None:
+                return out, False
+        m = MOD_NAME.match(text, j)
+        if not m:
+            return out, False
+        e = m.end()
+        if e < n and not (text[e] in " \r\n" or text.startswith(("--", "/-"), e)):
+            return out, False
+        out.append(m.group(0))
+        i = skip(e)
+
+
+def imports(path):
+    """module names imported by a Lean file's header, and whether that is sure (see header); an unreadable file: sure
+    of nothing"""
+    try:
+        with open(path, "rb") as f:
+            text = f.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return [], False
+    return header(text)
+
+
+def trace_imports(path):
+    """the module names a build's .trace records as its imports (Lake 4.33.1: inputs -> ["deps", [..., ["imports",
+    [["<Module> transitive imports (legacy)", hash], ["<Module>:importAllArts", hash], ...]]]], or a hash alone for no
+    imports), or None: no trace, or not a JSON trace (a trace from a test stub, say). "bad" when it is JSON but not of
+    that form: the caller then fails closed.
+    The captions are exactly Lake 4.33.1's (src/lean/lake/Lake/Build/Module.lean: ModuleImportInfo.nil and
+    computeExportInfo; addImport mixes one pair per import): "<M> transitive imports (public|meta|all|legacy)" and
+    "<M>:importArts", "<M>:importArts (meta)", "<M>:importAllArts". A file that is not a `module` imports with
+    (legacy); a `module` file with (public), (meta) for `meta import`, (all) for `import all`. r6 accepted only
+    (legacy): every module-system build (all of FormalConjectures, its ForMathlib and Util) was "bad", and with it
+    everything importing one (prod's first snapshot, Dec 6: 1,406 unsure and 16,236 importers dropped, all up to date
+    for Lake; its stats said dep_unbuilt 17,390, counting 1,154 unsure ones twice)."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    if not raw.lstrip().startswith(b"{"):
+        return None
+    try:
+        d = json.loads(raw)
+        found = None
+        for inp in d["inputs"]:
+            if isinstance(inp, list) and len(inp) == 2 and inp[0] == "deps":
+                for e in inp[1]:
+                    if isinstance(e, list) and len(e) == 2 and e[0] == "imports":
+                        found = e[1]
+        if isinstance(found, str):
+            return []
+        names = set()
+        for e in found:
+            m = re.fullmatch(r"(\S+?)(?::importArts|:importArts \(meta\)|:importAllArts"
+                             r"| transitive imports \((?:public|meta|all|legacy)\))", e[0])
+            if not m or not MOD_NAME.fullmatch(m.group(1)):
+                return "bad"
+            names.add(m.group(1))
+        return sorted(names)
+    except (ValueError, KeyError, TypeError, IndexError):
+        return "bad"
+
+
+def mod_rel(name):
+    """module name -> relative path without extension (« » dropped, as Lake does for file names)"""
+    return name.replace("«", "").replace("»", "").replace(".", "/")
+
+
+class Build:
+    """the .lake/build tree of a workspace, grouped by module (relative path without extension)"""
+
+    def __init__(self, root):
+        self.root = root
+        self.lib = os.path.join(root, ".lake", "build", "lib", "lean")
+        self.ir = os.path.join(root, ".lake", "build", "ir")
+        self.files = {}  # rel -> [absolute paths]
+        for base in (self.lib, self.ir):
+            for d, _, fs in os.walk(base):
+                for f in fs:
+                    p = os.path.join(d, f)
+                    rel = os.path.relpath(p, base)
+                    dn, bn = os.path.split(rel)
+                    self.files.setdefault(os.path.join(dn, bn.split(".", 1)[0]), []).append(p)
+
+    def traced(self, rel):
+        """a complete build: a non-empty .trace and a non-empty .olean (r5: an empty .olean is not a build)"""
+        try:
+            return all(os.stat(os.path.join(self.lib, rel + e)).st_size > 0 for e in (".trace", ".olean"))
+        except OSError:
+            return False
+
+    def remove(self, rel):
+        for p in self.files.pop(rel, []):
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+
+
+def ws(root, names):
+    """the workspace modules (with a source in root) among module names, as relative paths"""
+    return sorted({r for r in map(mod_rel, names) if os.path.isfile(os.path.join(root, r + ".lean"))})
+
+
+def deps(root, rel, cache):
+    """the workspace modules module rel imports in root, or None when that is not sure. From the .trace of its build
+    in root (Lake's own record of what it compiled against) when there is one; else from its header (see header).
+    Unsure: a JSON trace of another form, a header Lean could read otherwise and no trace, or both and they differ."""
+    if rel not in cache:
+        h, sure = imports(os.path.join(root, rel + ".lean"))
+        t = trace_imports(os.path.join(root, ".lake", "build", "lib", "lean", rel + ".trace"))
+        if t == "bad":
+            v = None
+        elif t is not None:
+            v = ws(root, t) if not sure or ws(root, h) == ws(root, t) else None
+        else:
+            v = ws(root, h) if sure else None
+        cache[rel] = v
+    return cache[rel]
+
+
+def update(root):
+    oma = os.path.join(root, ".oma")
+    seen_oma, seen_lib, changed = set(), set(), set()
+    counts = {"files": 0, "written": 0}
+    t = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
+    for m in t:
+        name = m.name
+        if name.startswith("./"):
+            name = name[2:]
+        parts = name.split("/")
+        if parts[0] not in OMA_DIRS or ".." in parts or not (m.isfile() or m.issym()):
+            continue
+        dst = os.path.join(oma, name)
+        seen_oma.add(name)
+        counts["files"] += 1
+        if m.issym():
+            if not (os.path.islink(dst) and os.readlink(dst) == m.linkname):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                tmp = dst + ".lts-tmp"
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
+                os.symlink(m.linkname, tmp)
+                os.replace(tmp, dst)
+            continue
+        data = t.extractfile(m).read()
+        if not same_bytes(dst, data):
+            put(dst, data, 0o755 if m.mode & 0o111 else 0o644)
+            counts["written"] += 1
+        # the merged libraries, named as tools/check.sh copy_library names them (S_/R_ + non-alnum -> _)
+        if len(parts) == 2 and parts[0] in LIBS and parts[1].endswith(".lean"):
+            lib, pre = LIBS[parts[0]]
+            rel = lib + "/" + pre + re.sub(r"[^A-Za-z0-9]", "_", parts[1][:-5])
+            seen_lib.add(rel)
+            ldst = os.path.join(root, rel + ".lean")
+            if not same_bytes(ldst, data):
+                put(ldst, data)
+                changed.add(rel)
+    # what main no longer has
+    removed = 0
+    for d in OMA_DIRS:
+        for dp, _, fs in os.walk(os.path.join(oma, d)):
+            for f in fs:
+                p = os.path.join(dp, f)
+                if os.path.relpath(p, oma) not in seen_oma:
+                    os.unlink(p)
+                    removed += 1
+    for lib, pre in LIBS.values():
+        try:
+            names = os.listdir(os.path.join(root, lib))
+        except FileNotFoundError:
+            continue
+        for f in names:
+            if f.startswith(pre) and f.endswith(".lean") and lib + "/" + f[:-5] not in seen_lib:
+                os.unlink(os.path.join(root, lib, f))
+                changed.add(lib + "/" + f[:-5])
+                removed += 1
+    # build outputs
+    b = Build(root)
+    drop = {"setup_json": 0, "incomplete": 0, "orphan": 0, "dirty": 0, "dep_unbuilt": 0}
+    for rel, ps in list(b.files.items()):
+        for p in [p for p in ps if p.endswith(".setup.json")]:
+            os.unlink(p)
+            ps.remove(p)
+            drop["setup_json"] += 1
+        if not ps:
+            b.files.pop(rel)
+    drop["unsure"] = 0
+    for rel in list(b.files):
+        if not b.traced(rel):
+            b.remove(rel); drop["incomplete"] += 1
+        elif rel.split("/", 1)[0] in ("OMAStatements", "OMAReductions") and not os.path.isfile(os.path.join(root, rel + ".lean")):
+            b.remove(rel); drop["orphan"] += 1
+    # what each module imports: what its header says and what its build's trace says (both: a source changed since
+    # its build is dropped below anyway); a module whose imports are not sure loses its build (r5: fail closed)
+    edges = {}
+
+    def edges_of(rel):
+        if rel not in edges:
+            h, sure = imports(os.path.join(root, rel + ".lean"))
+            t = trace_imports(os.path.join(b.lib, rel + ".trace"))
+            # (a merged-library import counts whether or not its source is still there: a module removed from main
+            # keeps the edge from its importers, which then lose their builds below; ws() alone dropped that edge with
+            # the source, and an importer kept a build of a module that no longer loads: review r6, finding 3)
+            names = list(h) + (t if isinstance(t, list) else [])
+            edges[rel] = set(ws(root, names)) | {r for r in map(mod_rel, names) if r.split("/", 1)[0] in LIB_DIRS}
+            if (t == "bad" or (not sure and t is None)) and rel in b.files:
+                b.remove(rel); drop["unsure"] += 1
+        return edges[rel]
+    # changed modules and everything that imports them, transitively (within the merged libraries: nothing else
+    # imports them)
+    rdeps = {}
+    for lib, _ in LIBS.values():
+        try:
+            names = os.listdir(os.path.join(root, lib))
+        except FileNotFoundError:
+            continue
+        for f in names:
+            if f.endswith(".lean"):
+                rel = lib + "/" + f[:-5]
+                for d in edges_of(rel):
+                    rdeps.setdefault(d, []).append(rel)
+    todo, dirty = list(changed), set(changed)
+    while todo:
+        for r in rdeps.get(todo.pop(), []):
+            if r not in dirty:
+                dirty.add(r); todo.append(r)
+    for rel in dirty:
+        if rel in b.files:
+            b.remove(rel); drop["dirty"] += 1
+    # a built module whose workspace imports are not all built would pass lts-check's fast path but not load. Every
+    # build's imports are read first: edges_of drops an unsure module's build, and that drop must be seen by every
+    # importer (r6 read them inside the loop, so an importer visited before the unsure module kept its build)
+    for rel in list(b.files):
+        edges_of(rel)
+    again = True
+    while again:
+        again = False
+        for rel in list(b.files):
+            # (edges_of may drop rel itself as unsure: counted there, not again here)
+            if os.path.isfile(os.path.join(root, rel + ".lean")) and any(d not in b.files for d in edges_of(rel)) \
+                    and rel in b.files:
+                b.remove(rel); drop["dep_unbuilt"] += 1; again = True
+    print(json.dumps({"oma_files": counts["files"], "written": counts["written"], "removed": removed,
+                      "changed_modules": len(changed), "built_kept": len(b.files), "dropped": drop}))
+
+
+def seed(cur, new):
+    """NEW's .lake/build, for a new snapshot NEW made from the current one CUR (lts-fcsync, which does not hold CUR's
+    build lock: a Lake may be writing in CUR meanwhile). Only modules whose build in CUR is complete and frozen (every
+    file read-only: inherited from the snapshot CUR was made from, or harvested) are hardlinked; each link is checked
+    after it is made (the same inode as the read-only file seen, else the module is left out). A module CUR built
+    itself (Lake's files are writable), is building, or did not finish is left out: the harvest (under both build
+    locks, see harvest) brings it over once valid. Nothing in CUR is changed: no file of CUR is made read-only here
+    (r4 linked CUR's whole build tree with cp -al and froze it with chmod a-w, while Lake could be writing there).
+    Other files of the build tree: linked only when read-only; symlinks copied."""
+    src, dst = os.path.join(cur, ".lake", "build"), os.path.join(new, ".lake", "build")
+    cb = Build(cur)
+    n = {"linked": 0, "own": 0, "incomplete": 0, "raced": 0, "other": 0}
+
+    def frozen(p):
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            return None
+        return st if stat.S_ISREG(st.st_mode) and not st.st_mode & 0o222 else None
+
+    def link(p, st):
+        q = os.path.join(dst, os.path.relpath(p, src))
+        os.makedirs(os.path.dirname(q), exist_ok=True)
+        try:
+            os.link(p, q)
+        except FileNotFoundError:
+            return None
+        s2 = os.lstat(q)
+        if (s2.st_dev, s2.st_ino) != (st.st_dev, st.st_ino):
+            os.unlink(q)
+            return None
+        return q
+
+    for rel, ps in cb.files.items():
+        if not cb.traced(rel):
+            n["incomplete"] += 1
+            continue
+        sts = [frozen(p) for p in ps]
+        if not all(sts) or any(p.endswith(".setup.json") for p in ps):
+            n["own"] += 1
+            continue
+        done = []
+        for p, st in sorted(zip(ps, sts), key=lambda x: x[0].endswith(".trace")):   # the trace last
+            q = link(p, st)
+            if q is None:
+                for x in done:
+                    os.unlink(x)
+                n["raced"] += 1
+                break
+            done.append(q)
+        else:
+            n["linked"] += 1
+    for d, dirs, fs in os.walk(src):
+        if d in (cb.lib, cb.ir):
+            dirs[:] = []
+            continue
+        for f in fs:
+            p = os.path.join(d, f)
+            if os.path.islink(p):
+                q = os.path.join(dst, os.path.relpath(p, src))
+                os.makedirs(os.path.dirname(q), exist_ok=True)
+                os.symlink(os.readlink(p), q)
+            else:
+                st = frozen(p)
+                if st and link(p, st):
+                    n["other"] += 1
+    os.makedirs(dst, exist_ok=True)
+    print(json.dumps(n))
+
+
+def heal(cur):
+    """what an interrupted harvest left in CUR: a module without a complete build whose files are read-only (Lake's
+    own unfinished outputs are writable; read-only ones are links shared with another snapshot) loses its files, here
+    only; and a read-only *.setup.json (Lake rewrites it in place whenever it builds that module) goes. Under CUR's build
+    lock. Before r4 a harvest linked setup.json too, and a harvest killed between a module's first link and its trace
+    left exactly such a module: Lake then built it and failed on the first shared file ("permission denied"). A file
+    gone meanwhile (lts-prebuild-feed's setup.json sweep, as lts) is not an error (r5)."""
+    b, n = Build(cur), {"partial": 0, "setup_json": 0}
+
+    def ro(p):
+        try:
+            return stat.S_ISREG(os.lstat(p).st_mode) and not os.lstat(p).st_mode & 0o222
+        except FileNotFoundError:
+            return False
+    for rel, ps in list(b.files.items()):
+        if not b.traced(rel) and any(ro(p) for p in ps):
+            b.remove(rel); n["partial"] += 1
+            continue
+        for p in ps:
+            if p.endswith(".setup.json") and ro(p):
+                try:
+                    os.unlink(p); n["setup_json"] += 1
+                except FileNotFoundError:
+                    pass
+    return n
+
+
+def harvest(old, cur):
+    """modules OLD built after it was made: link them into CUR where CUR has the same sources (same inodes: unchanged
+    sources are hardlinked from snapshot to snapshot) for them and every module they import, transitively, and every
+    module they import, transitively, is in CUR the very build it is in OLD (same .olean and .trace inodes: inherited
+    by both, or harvested), so that the build linked is exactly what Lake would find up to date in CUR. r5: the whole
+    import closure is checked (r4 checked only the direct imports: C importing B importing A was linked with B shared
+    and A rebuilt in CUR), and the imports are read from the build's own .trace (Lake's record; the header parsed in
+    full otherwise, see deps); a module whose imports are not sure is not linked. An import CUR built itself is
+    another build, whose outputs Lake need not find equal to OLD's (Lake hashes import artifacts): the module is left
+    for CUR to build, never linked to be found stale there (Lake would then rewrite its shared, read-only files).
+    *.setup.json is never linked (Lake's input for one lean run, rewritten in place by every build of the module). The
+    trace is linked last, so a module without its trace is a partial link: heal() removes it on the next run."""
+    healed = heal(cur)
+    ready = os.path.join(old, ".lts", "ready")
+    t0 = os.stat(ready).st_mtime if os.path.exists(ready) else 0
+    ob, cb = Build(old), Build(cur)
+
+    def mtime(p):
+        try:
+            return os.stat(p).st_mtime
+        except OSError:
+            return -1
+    cand = [rel for rel in ob.files
+            if rel not in cb.files and ob.traced(rel) and mtime(os.path.join(ob.lib, rel + ".trace")) >= t0]
+    cache, got = {}, set()
+
+    def same_src(rel):
+        """the same source in OLD and CUR: the same inode (sources under a directory are hardlinked from snapshot to
+        snapshot), or the same bytes (lts-fcsync copies the workspace's top-level files, FormalConjecturesUtil.lean and
+        FormalConjecturesForMathlib.lean among them, into every snapshot: a new inode each time, and before this every
+        module importing one of them, all of FormalConjectures and the reductions, was never harvested). Lake's trace
+        hashes the source's bytes, so equal bytes are the same input for Lake."""
+        pa, pc = os.path.join(old, rel + ".lean"), os.path.join(cur, rel + ".lean")
+        try:
+            a, c = os.stat(pa), os.stat(pc)
+        except FileNotFoundError:
+            return False
+        if (a.st_dev, a.st_ino) == (c.st_dev, c.st_ino):
+            return True
+        if not (stat.S_ISREG(a.st_mode) and stat.S_ISREG(c.st_mode)) or a.st_size != c.st_size:
+            return False
+        try:
+            with open(pa, "rb") as f, open(pc, "rb") as g:
+                return f.read() == g.read()
+        except OSError:
+            return False
+
+    def closure_same(rel, seen):
+        if rel in seen:
+            return True
+        seen.add(rel)
+        ds = deps(old, rel, cache)
+        return ds is not None and same_src(rel) and all(closure_same(d, seen) for d in ds)
+
+    def same_build(rel):
+        try:
+            for ext in (".olean", ".trace"):
+                a, c = os.stat(os.path.join(ob.lib, rel + ext)), os.stat(os.path.join(cb.lib, rel + ext))
+                if (a.st_dev, a.st_ino) != (c.st_dev, c.st_ino):
+                    return False
+        except OSError:
+            return False
+        return True
+
+    def in_cur(rel, memo):
+        """rel's build in CUR is OLD's, and so are all its imports', transitively"""
+        if rel in got:
+            return True
+        if rel not in memo:
+            memo[rel] = False   # (an import cycle is no build)
+            ds = deps(old, rel, cache)
+            memo[rel] = (ds is not None and cb.traced(rel) and same_build(rel)
+                         and all(in_cur(d, memo) for d in ds))
+        return memo[rel]
+
+    pending = [r for r in cand if closure_same(r, set())]
+    progress = True
+    while progress:
+        progress, memo = False, {}
+        for rel in list(pending):
+            if not all(in_cur(d, memo) for d in deps(old, rel, cache)):
+                continue
+            pending.remove(rel)
+            srcs = sorted((p for p in ob.files[rel] if not p.endswith(".setup.json")),
+                          key=lambda p: p.endswith(".trace"))  # the trace last
+            dsts = []
+            try:
+                for p in srcs:
+                    st = os.stat(p)
+                    if st.st_mode & 0o222:
+                        os.chmod(p, stat.S_IMODE(st.st_mode) & ~0o222)
+                    base = ob.lib if p.startswith(ob.lib + "/") else ob.ir
+                    q = os.path.join(cb.lib if base == ob.lib else cb.ir, os.path.relpath(p, base))
+                    os.makedirs(os.path.dirname(q), exist_ok=True)
+                    os.link(p, q)
+                    dsts.append(q)
+            except OSError:
+                for q in dsts:
+                    try:
+                        os.unlink(q)
+                    except FileNotFoundError:
+                        pass
+                continue
+            got.add(rel); progress = True
+    print(json.dumps({"candidates": len(cand), "linked": len(got), "healed": healed}))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "update":
+        update(os.path.abspath(sys.argv[2]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "harvest":
+        harvest(os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "seed":
+        seed(os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]))
+    else:
+        sys.exit("usage: lts-snap update DIR < tar | lts-snap harvest OLD CUR | lts-snap seed CUR NEW")

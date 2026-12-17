@@ -1,0 +1,4 @@
+test/
+*.tgz
+.git
+__pycache__/
