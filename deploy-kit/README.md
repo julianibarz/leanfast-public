@@ -6,13 +6,10 @@ Without the old server's data: `install.sh base`, then `toolchain`, then `bootst
 A Hugging Face Docker Space version is in `hf-space/` (see its README).
 `RUNBOOK-handover.md` is the operator handover (what runs, retention guarantees, what to check after a boot).
 
-The leanfast release archives `install.sh` expects in `hetzner/releases/` are on the GitHub release
-`lts-check-20261213` of this repository:
+The leanfast release archives `install.sh` expects are in `hetzner/releases/` (built from this repository's code;
+`0.2.0-rc9w-lake` is the rollback only). Check them with:
 
-    mkdir -p hetzner/releases && cd hetzner/releases
-    curl -fLO https://github.com/julianibarz/leanfast-public/releases/download/lts-check-20261213/0.2.0-rc9w-lake-noret.tgz
-    curl -fLO https://github.com/julianibarz/leanfast-public/releases/download/lts-check-20261213/0.2.0-rc9w-lake.tgz
-    sha256sum -c <<'S'
+    cd hetzner/releases && sha256sum -c <<'S'
     9b4f27641e890696a27cfd223a56a0d56deb9357358db41f9237f7a669f00ebf  0.2.0-rc9w-lake-noret.tgz
     43dd1fd8762c06518bf20eeca28fdc7171946676f0767c53031d94aa282de6dd  0.2.0-rc9w-lake.tgz
     S
