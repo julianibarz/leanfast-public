@@ -1,0 +1,46 @@
+diff --git a/tools/accept_lane.py b/tools/accept_lane.py
+index 94c9497..c754d6e 100755
+--- a/tools/accept_lane.py
++++ b/tools/accept_lane.py
+@@ -75,7 +75,8 @@ Config, environment only (no secret in the environment: both keys are read from
+   auto: reported in live), ACCEPT_LANE_SHADOW_FILES (10, 1..20), ACCEPT_LANE_SHADOW_INTERVAL (600, 60..86400),
+   ACCEPT_LANE_MAX_CHECKS (3, 1..10), ACCEPT_LANE_SHADOW_MAX_CHECKS (1, 1..3), ACCEPT_LANE_STATE_DIR,
+   ACCEPT_LANE_ACCEPT_CHUNK_BYTES (262144, 4096..450000), ACCEPT_LANE_STOP_BUDGET (90, 10..600),
+-  ACCEPT_LANE_STATUS_FILE (optional: a JSON status line, counts and hz1 busy %, rewritten each cycle), ACCEPT_LANE_ONCE.
++  ACCEPT_LANE_IDLE_ONLY (1, the default: no claim while hz1's signed /v1/capacity shows queued_all > 0 or no free
++  slots, and a shadow claim is at most its free slots; 0: off), ACCEPT_LANE_STATUS_FILE (optional: a JSON status line, counts and hz1 busy %, rewritten each cycle), ACCEPT_LANE_ONCE.
+   Tests only: ACCEPT_LANE_ALLOW_HTTP=1 (http and loopback URLs), ACCEPT_LANE_ALLOW_TEST_KEYS=1, ACCEPT_LANE_ED25519=ref
+   (the built-in verifier even with `cryptography` installed).
+ Every 429 from the site is logged on its own line, "site 429 rate_limited #<count> ...", and counted (site_429 in
+@@ -654,6 +655,14 @@ def run_claim(cfg, site: Site, slot: int, stats: dict) -> str:
+         if n == 0:
+             log(f"slot {slot}: no room on the checking server: nothing claimed")
+             return "idle"
++        free = None
++        if cfg.idle_only:   # (ACCEPT_LANE_IDLE_ONLY: hz1's own queue keeps priority; the lane fills idle slots only)
++            cb = cap.get("body") if isinstance(cap.get("body"), dict) else {}
++            qa, free = _whole(cb.get("queued_all")), _whole(cb.get("free_slots"))
++            if qa is None or free is None or qa > 0 or free == 0:
++                log(f"slot {slot}: hz1 has a queue, skipping claim (queued {qa if qa is not None else '?'}, "
++                    f"free slots {free if free is not None else '?'})")
++                return "shadow" if stats.get("mode") == "shadow" else "idle"
+         st, ms = site.post({"action": "main_state"})
+         commit = (ms or {}).get("state", {}).get("commit") if isinstance(ms, dict) else None
+         if st != 200 or not isinstance(commit, str) or not HEX40.match(commit):
+@@ -666,7 +675,7 @@ def run_claim(cfg, site: Site, slot: int, stats: dict) -> str:
+         if mode == "shadow":
+             if slot > 1:
+                 return "idle"   # (shadow: one sample at a time)
+-            n = min(n, cfg.shadow_files)
++            n = min(n, cfg.shadow_files, free if free is not None else n)
+         # (the site's claim-time form c<14 digits>, so holdBlocked applies; "hzl" + hex: never a GitHub lane's id)
+         claim = "c" + time.strftime("%Y%m%d%H%M%S", time.gmtime()) + "hzl" + secrets.token_hex(4)
+         st, ans = site.post({"action": "claim", "claim": claim, "n": n})
+@@ -1047,6 +1056,7 @@ def config() -> "Cfg | None":
+     c.retry_s = num("ACCEPT_LANE_RETRY_SECONDS", 900, 120, 3600)   # (live; the site: more than 60 s, at most 6 h)
+     c.shadow_files = num("ACCEPT_LANE_SHADOW_FILES", 10, 1, 20)
+     c.shadow_interval = num("ACCEPT_LANE_SHADOW_INTERVAL", 600, 60, 86400)
++    c.idle_only = num("ACCEPT_LANE_IDLE_ONLY", 1, 0, 1) == 1   # (1: claim only while hz1 has no queue and free slots)
+     c.max_checks = num("ACCEPT_LANE_MAX_CHECKS", 3, 1, 10)
+     c.shadow_max_checks = num("ACCEPT_LANE_SHADOW_MAX_CHECKS", 1, 1, 3)
+     c.accept_chunk = num("ACCEPT_LANE_ACCEPT_CHUNK_BYTES", 262144, 4096, 450000)
