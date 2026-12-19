@@ -22,7 +22,7 @@ log() { echo "[probe $(date -u +%TZ)] $*" >&2; }
 emit() { local out="{" sep="" k; for k in "${ORDER[@]}"; do out+="$sep\"$k\":${J[$k]}"; sep=","; done; echo "$out}"; }
 trap emit EXIT
 
-str probe_version "1"; str sha "$SHA"; str bucket "$BUCKET"
+str probe_version "2"; str sha "$SHA"; str bucket "$BUCKET"
 str hf_job_id "${HF_JOB_ID:-}"; str hf_flavor "${HF_JOB_FLAVOR:-}"; str hf_env_cpu_cores "${CPU_CORES:-}"; str hf_env_memory "${MEMORY:-}"
 put nproc "$(nproc 2>/dev/null || echo null)"
 str cpu_model "$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')"
@@ -59,6 +59,73 @@ if command -v bwrap >/dev/null; then
 else put bwrap_root null; put bwrap_user null; fi
 if unshare -U true 2>/dev/null; then put unshare_U_root true; else put unshare_U_root false; fi
 if su lts -s /bin/sh -c 'unshare -U true' 2>/dev/null; then put unshare_U_user true; else put unshare_U_user false; fi
+
+# sandbox without user namespaces: Landlock ABI + a real FS restriction, seccomp (socket() EPERM unless AF_UNIX), uid drop
+if command -v python3 >/dev/null; then
+  cat > /tmp/sbx_probe.py <<'SBX'
+# sbx_probe.py: can a sandbox without user namespaces work here? Prints one JSON object. Read-only, x86_64 Linux.
+# landlock_abi: ABI version (444 + LANDLOCK_CREATE_RULESET_VERSION) or -errno; landlock_fs_works: a child restricted to
+# reading /usr only can read /usr/bin/env but not /etc/hostname; seccomp_works: a child with NO_NEW_PRIVS + a BPF filter
+# (socket() fails with EPERM unless AF_UNIX) gets EPERM for AF_INET and a socket for AF_UNIX; setuid_ok: root can drop to
+# uid 65534 in a child and then cannot read a root 0400 file.
+import ctypes, json, os, socket, struct, tempfile
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+out = {}
+def child(fn):
+    r, w = os.pipe(); pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try: v = fn()
+        except Exception as e: v = "exc:" + type(e).__name__ + ":" + str(e)[:80]
+        os.write(w, json.dumps(v).encode()); os._exit(0)
+    os.close(w); data = os.read(r, 4096); os.waitpid(pid, 0)
+    return json.loads(data) if data else "child died"
+v = libc.syscall(444, None, 0, 1)
+out["landlock_abi"] = v if v >= 0 else -ctypes.get_errno()
+def ll():
+    READ_FILE, READ_DIR = 1 << 2, 1 << 3
+    attr = struct.pack("Q", READ_FILE | READ_DIR)
+    fd = libc.syscall(444, attr, len(attr), 0)
+    if fd < 0: return "create errno %d" % ctypes.get_errno()
+    pfd = os.open("/usr", os.O_PATH | os.O_DIRECTORY)
+    rule = struct.pack("=Qi", READ_FILE | READ_DIR, pfd)
+    if libc.syscall(445, fd, 1, rule, 0) < 0: return "add errno %d" % ctypes.get_errno()
+    if libc.prctl(38, 1, 0, 0, 0) != 0: return "nnp errno %d" % ctypes.get_errno()
+    if libc.syscall(446, fd, 0) < 0: return "restrict errno %d" % ctypes.get_errno()
+    ok_in = os.path.exists("/usr/bin/env") and len(open("/usr/bin/env", "rb").read(4)) == 4
+    try: open("/etc/hostname").read(); blocked = False
+    except PermissionError: blocked = True
+    return ok_in and blocked
+out["landlock_fs_works"] = child(ll) if out["landlock_abi"] > 0 else None
+def sc():
+    f = [(0x20,0,0,4),(0x15,0,5,0xc000003e),(0x20,0,0,0),(0x15,0,3,41),(0x20,0,0,16),(0x15,1,0,1),(0x06,0,0,0x00050001),(0x06,0,0,0x7fff0000)]
+    buf = b"".join(struct.pack("=HBBI", *x) for x in f)
+    arr = ctypes.create_string_buffer(buf, len(buf))
+    class Prog(ctypes.Structure): _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+    p = Prog(len(f), ctypes.addressof(arr))
+    if libc.prctl(38, 1, 0, 0, 0) != 0: return "nnp errno %d" % ctypes.get_errno()
+    if libc.prctl(22, 2, ctypes.byref(p), 0, 0) != 0: return "seccomp errno %d" % ctypes.get_errno()
+    try: socket.socket(socket.AF_INET, socket.SOCK_STREAM); inet_blocked = False
+    except PermissionError: inet_blocked = True
+    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).close()
+    return inet_blocked
+out["seccomp_works"] = child(sc)
+if os.getuid() == 0:
+    d = tempfile.mkdtemp(); p = os.path.join(d, "s"); open(p, "w").write("x"); os.chmod(p, 0o400); os.chmod(d, 0o755)
+    def su():
+        os.setgroups([]); os.setresgid(65534, 65534, 65534); os.setresuid(65534, 65534, 65534)
+        try: open(p).read(); return False
+        except PermissionError: return True
+    out["setuid_ok"] = child(su); os.unlink(p); os.rmdir(d)
+else: out["setuid_ok"] = None
+print(json.dumps(out))
+SBX
+  sbx=$(python3 -I /tmp/sbx_probe.py 2>/dev/null) || sbx=""
+  if [ -n "$sbx" ]; then for k in landlock_abi landlock_fs_works seccomp_works setuid_ok; do
+    v=$(printf %s "$sbx" | python3 -I -c "import json,sys; print(json.dumps(json.load(sys.stdin).get('$k')))"); put "$k" "$v"; done
+  else put landlock_abi null; fi
+fi
 
 if [ "$DL" = 1 ]; then
   mkdir -p "$W/in" "$W/root"
