@@ -30,9 +30,9 @@ oma_clone() (
   trap 'exit 1' HUP INT TERM
   # blob-less, with every commit's trees: `lts-prebuild all` (lts-prebuild.service) reads main's whole history with
   # git log --name-only. (The Space clones with --filter=tree:0 and warms up without it.) Blobs come in one batch
-  # later (oma_prefetch).
+  # later (oma_prefetch). main only: with all ~4000 branches a later `git fetch` stalled in negotiation (hz1, 12-18).
   log "cloning $url (blob-less)"
-  timeout -k 10 "${LTS_OMA_CLONE_TIMEOUT_S:-7200}" git clone -q --bare --filter=blob:none "$url" "$t/oma.git"
+  timeout -k 10 "${LTS_OMA_CLONE_TIMEOUT_S:-7200}" git clone -q --bare --single-branch --branch main --filter=blob:none "$url" "$t/oma.git"
   git -C "$t/oma.git" config remote.origin.fetch '+refs/heads/main:refs/heads/main'
   GIT_NO_LAZY_FETCH=1 git -C "$t/oma.git" ls-tree refs/heads/main -- tools data statements reductions proofs >/dev/null
   # /srv/lts is root's; fill the existing directory owned by lts rather than replacing it.
@@ -76,13 +76,17 @@ base() {
   id lts >/dev/null 2>&1 || useradd -m -U -s /bin/bash lts
   usermod -aG lf lts
   id swarm >/dev/null 2>&1 || useradd -m -U -s /bin/bash swarm
+  # ltsgh: lts-ghcompare's user (GitHub compare proofs: its cache, the optional token /etc/lts/github-token, ltsgh 600)
+  id ltsgh >/dev/null 2>&1 || useradd -r -U -d /var/lib/ltsgh -s /usr/sbin/nologin ltsgh
+  install -d -o ltsgh -g ltsgh -m 700 /var/lib/ltsgh
+  [ ! -e /etc/lts/github-token ] || { chown ltsgh:ltsgh /etc/lts/github-token; chmod 600 /etc/lts/github-token; }
   install -d -o swarm -g swarm -m 700 /home/swarm/.ssh; touch /home/swarm/.ssh/authorized_keys
   grep -qxF "$(cat $B/swarm.pub)" /home/swarm/.ssh/authorized_keys || cat $B/swarm.pub >> /home/swarm/.ssh/authorized_keys
   chown swarm:swarm /home/swarm/.ssh/authorized_keys; chmod 600 /home/swarm/.ssh/authorized_keys
   install -d -m 750 -o ltsapi -g ltsapi /var/lib/ltsapi
   log "sudoers (lts: memory-capped scopes as itself only; ltsapi: lts-check/lts-kill as lts; swarm: operator)"
   U=$(id -u lts) G=$(id -g lts)
-  printf 'Defaults:lts !use_pty\nDefaults:ltsapi !use_pty\nlts ALL=(root) NOPASSWD: /usr/bin/true, /usr/bin/systemd-run --quiet --scope -p MemoryMax=6G -p MemorySwapMax=0 --uid=%s --gid=%s -- *\nltsapi ALL=(lts) NOPASSWD: /srv/lts/bin/lts-check *, /srv/lts/bin/lts-kill *\n' $U $G > /etc/sudoers.d/lts.new
+  printf 'Defaults:lts !use_pty\nDefaults:ltsapi !use_pty\nlts ALL=(root) NOPASSWD: /usr/bin/true, /usr/bin/systemd-run --quiet --scope -p MemoryMax=6G -p MemorySwapMax=0 --uid=%s --gid=%s -- *\nlts ALL=(ltsgh) NOPASSWD: /srv/lts/bin/lts-ghcompare *\nltsapi ALL=(lts) NOPASSWD: /srv/lts/bin/lts-check *, /srv/lts/bin/lts-kill *\n' $U $G > /etc/sudoers.d/lts.new
   printf 'swarm ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/90-lts-operator.new
   for s in lts 90-lts-operator; do chmod 440 /etc/sudoers.d/$s.new; visudo -cqf /etc/sudoers.d/$s.new; mv -f /etc/sudoers.d/$s.new /etc/sudoers.d/$s; done
   log "directories"
@@ -95,7 +99,7 @@ base() {
     /var/lib/leanfast/state/store /var/lib/leanfast/state/store/commands /var/lib/leanfast/state/store/crash /var/lib/leanfast/state/log
   install -d -o lf -g lf -m 700 /var/lib/leanfast/state/run
   log "scripts and server files"
-  for f in lts-api lts-check lts-kill lts-fcsync lts-snap lts-prebuild lts-timing.py lts-state-migrate lts-state-rollback; do inst srv/lts/bin/$f root root 755; done
+  for f in lts-api lts-check lts-kill lts-fcsync lts-omafetch lts-ghcompare lts-hourly lts-snap lts-prebuild lts-timing.py lts-state-migrate lts-state-rollback; do inst srv/lts/bin/$f root root 755; done
   for f in lean_path lean_path_fcmain parity_checksh fc_rev leanfast_rel; do inst srv/lts/$f root root 644; done
   inst usr/local/sbin/lts-prebuild-feed root root 755
   inst home/lts/.gitconfig lts lts 644
@@ -106,7 +110,7 @@ base() {
   inst etc/leanfast/leanfastd-ro root root 755; inst etc/leanfast/leanfastd-run-ro root root 755
   inst etc/leanfast/$V/leanfast.json root root 644; inst etc/leanfast/$V/env root root 644; ln -sfn $TC /etc/leanfast/$V/toolchain
   log "units and drop-ins"
-  for u in leanfastd.service lts-api.service lts-fcsync.service lts-fcsync.timer lts-prebuild.service lts-prebuild-feed.service lts-prebuild-feed.timer; do inst etc/systemd/system/$u root root 644; done
+  for u in leanfastd.service lts-api.service lts-omafetch.service lts-hourly.service lts-hourly.timer lts-fcsync.service lts-fcsync.timer lts-prebuild.service lts-prebuild-feed.service lts-prebuild-feed.timer; do inst etc/systemd/system/$u root root 644; done
   for d in leanfastd.service.d/harden.conf leanfastd.service.d/nocore.conf lts-prebuild.service.d/helper.conf lts-prebuild.service.d/finish-on-move.conf \
            lts-api.service.d/queue.conf lts-api.service.d/grants.conf lts-api.service.d/rented.conf lts-api.service.d/shadow.conf lts-api.service.d/trycap.conf \
            caddy.service.d/restart.conf; do inst etc/systemd/system/$d root root 644; done
@@ -192,7 +196,7 @@ finish() {
   [ -s /srv/lts/state/audit.key ] || log "note: no audit.key yet: lts-check makes a fresh one on the first check; cutover copies prod's"
   [ -f /srv/lts/api/keys.json ] || { printf '{}\n' > /srv/lts/api/keys.json; chown ltsapi:ltsapi /srv/lts/api/keys.json; chmod 600 /srv/lts/api/keys.json; log "empty keys.json (no client can call yet)"; }
   systemctl daemon-reload
-  systemctl enable --now leanfastd lts-api lts-fcsync.timer lts-prebuild-feed.timer
+  systemctl enable --now leanfastd lts-api lts-omafetch lts-hourly.timer lts-fcsync.timer lts-prebuild-feed.timer
   # lts-prebuild = the one-off 'all' pass (as on prod: enabled, ran once, now inactive); the copied workspace is already
   # built, so it is not started here: a full pass is hours of CPU beside the first checks. The feed timer builds new modules.
   systemctl enable lts-prebuild

@@ -725,7 +725,7 @@ prod's lts-want-fix scripts as they are; see 7.) + the fixes below. Line numbers
 ### Not a fix: Lean's messages in stored results
 
 Codex noted that the log of a stored result (Lean's messages) can quote the submission. The retention rule agreed on
-Dec 5 (site maintainer) keeps the hash, the verdict and the log for a job; the log is therefore allowed, and r5 changes
+Dec 5 (Guillaume) keeps the hash, the verdict and the log for a job; the log is therefore allowed, and r5 changes
 nothing there. (The file itself is erased at the job's final state: its work dir, and with 7. its content-addressed
 copy.)
 

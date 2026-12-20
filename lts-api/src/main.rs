@@ -61,6 +61,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -103,6 +105,93 @@ pub fn sign(secret: &[u8], ts: &str, method: &str, path: &str, body: &[u8]) -> S
     hex::encode(m.finalize().into_bytes())
 }
 
+// ---------- verdict receipts ----------
+struct ReceiptSigner {
+    key: SigningKey,
+    key_id: String,
+    public_keys: Vec<Value>,
+}
+
+fn receipt_key_path(mut env: impl FnMut(&str) -> Option<String>) -> Option<PathBuf> {
+    env("LTS_RECEIPT_KEY_FILE").map(PathBuf::from)
+        .or_else(|| env("CREDENTIALS_DIRECTORY").map(|d| PathBuf::from(d).join("verdict-key")))
+}
+
+impl ReceiptSigner {
+    // Bad or unavailable credentials disable receipts, never the gateway. Errors contain no key material.
+    fn load(path: Option<&std::path::Path>, old: &str) -> Option<Arc<Self>> {
+        let Some(path) = path else {
+            eprintln!("receipts: off (no key)");
+            return None;
+        };
+        // The seed stays in this process: no core dump (incl. piped core handlers) and no same-user ptrace/proc reads.
+        // Fail closed: if the kernel refuses, receipts stay off.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            eprintln!("receipts: off (cannot disable core dumps)");
+            return None;
+        }
+        let mut seed = match std::fs::read(path) {
+            Ok(seed) => seed,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    eprintln!("receipts: off (no key)");
+                } else {
+                    eprintln!("receipts: off (cannot read key)");
+                }
+                return None;
+            }
+        };
+        let key = match <&[u8; 32]>::try_from(seed.as_slice()) {
+            Ok(bytes) => SigningKey::from_bytes(bytes),
+            Err(_) => {
+                seed.fill(0);
+                eprintln!("receipts: off (key must be exactly 32 bytes)");
+                return None;
+            }
+        };
+        seed.fill(0);
+        let public = key.verifying_key().to_bytes();
+        let key_id = sha256_hex(&public)[..16].to_owned();
+        let mut public_keys = vec![json!({"key_id": key_id, "pub_b64": B64.encode(public)})];
+        let mut seen = HashSet::from([key_id.clone()]);
+        for entry in old.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let valid = entry.split_once(':').and_then(|(id, b64)| {
+                let bytes: [u8; 32] = B64.decode(b64.trim()).ok()?.try_into().ok()?;
+                VerifyingKey::from_bytes(&bytes).ok()?;
+                let id = id.trim();
+                (id == &sha256_hex(&bytes)[..16]).then(|| (id.to_owned(), bytes))
+            });
+            match valid {
+                Some((id, bytes)) => {
+                    if seen.insert(id.clone()) {
+                        public_keys.push(json!({"key_id": id, "pub_b64": B64.encode(bytes)}));
+                    }
+                }
+                None => eprintln!("receipts: ignoring invalid old public key"),
+            }
+        }
+        Some(Arc::new(Self { key, key_id, public_keys }))
+    }
+
+    fn public_json(&self) -> Value {
+        json!({"alg": "ed25519", "current": self.key_id, "keys": self.public_keys})
+    }
+}
+
+fn is_hex(v: &Value, len: usize) -> bool {
+    v.as_str().is_some_and(|s| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+// No floating point anywhere in signed records (including future nested metadata).
+fn receipt_integer_numbers(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n.is_i64() || n.is_u64(),
+        Value::Array(a) => a.iter().all(receipt_integer_numbers),
+        Value::Object(o) => o.values().all(receipt_integer_numbers),
+        _ => true,
+    }
+}
+
 struct Cfg {
     data: PathBuf,
     check: Vec<String>,
@@ -124,6 +213,9 @@ struct Cfg {
     read_grants: HashMap<String, Vec<String>>,
     /// per-key cap on a try (LTS_KEY_MAX_TRY_S="<key>:<s>,..."): that key's batches never hold a worker longer
     key_max_try: HashMap<String, u64>,
+    receipts: Option<Arc<ReceiptSigner>>,
+    receipt_ttl_s: i64,
+    receipt_keep_days: i64,
 }
 
 fn parse_key_max_try(s: &str) -> HashMap<String, u64> {
@@ -235,6 +327,10 @@ fn open_db_with(path: &std::path::Path, kill: Option<&[String]>) -> rusqlite::Re
          CREATE TABLE IF NOT EXISTS events(
            seq INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL);
          CREATE INDEX IF NOT EXISTS events_batch ON events(batch_id, seq);
+         CREATE TABLE IF NOT EXISTS receipts(
+           seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL, key_id TEXT NOT NULL,
+           owner TEXT NOT NULL, record TEXT NOT NULL, sig TEXT NOT NULL, created INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS receipts_created ON receipts(created);
          CREATE TABLE IF NOT EXISTS outbox(
            seq INTEGER PRIMARY KEY, url TEXT NOT NULL, key_id TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
            next_at INTEGER NOT NULL, created INTEGER NOT NULL, last_error TEXT);",
@@ -1108,6 +1204,38 @@ async fn post_renew(State(app): State<Shared>, Path(bid): Path<String>, req: axu
     }
 }
 
+async fn get_receipt_key(State(app): State<Shared>) -> Response {
+    match &app.cfg.receipts {
+        Some(signer) => axum::Json(signer.public_json()).into_response(),
+        None => err(StatusCode::NOT_FOUND, "receipts off").into_response(),
+    }
+}
+
+fn receipt_view(app: &App, c: &Connection, reader: &str, seq: i64) -> Result<Value, ApiErr> {
+    let row = c.query_row("SELECT * FROM receipts WHERE seq=?1", [seq], |r| {
+        Ok((r.get::<_, String>("owner")?, json!({
+            "record": r.get::<_, String>("record")?, "sig": r.get::<_, String>("sig")?,
+            "key_id": r.get::<_, String>("key_id")?, "seq": r.get::<_, i64>("seq")?,
+            "job_id": r.get::<_, String>("job_id")?
+        })))
+    }).optional().map_err(internal)?;
+    match row {
+        Some((owner, value)) if may_read(&app.cfg, reader, &owner) => Ok(value),
+        _ => Err(err(StatusCode::NOT_FOUND, "no such receipt")),
+    }
+}
+
+async fn get_receipt(State(app): State<Shared>, Path(seq): Path<i64>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    let r = async {
+        let key = guarded(&app, &method, &uri, &headers, b"").await?;
+        receipt_view(&app, &app.db.lock().unwrap(), &key, seq)
+    }.await;
+    match r {
+        Ok(v) => axum::Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 async fn get_job(State(app): State<Shared>, Path(jid): Path<String>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
     let r = async {
         let key = guarded(&app, &method, &uri, &headers, b"").await?;
@@ -1455,6 +1583,72 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> V
     }
 }
 
+/// Called only within record_result's transaction, after finalization supplied its finished timestamp.
+fn issue_receipt(app: &App, c: &Connection, jid: &str, result: &mut Value) -> rusqlite::Result<()> {
+    let Some(signer) = &app.cfg.receipts else { return Ok(()); };
+    let (owner, skip, mut record) = c.query_row(
+        "SELECT j.*, b.key_id AS owner, b.skip_checks, b.client_batch_id
+         FROM jobs j JOIN batches b ON b.id=j.batch_id WHERE j.id=?1", [jid], |r| {
+            Ok((r.get::<_, String>("owner")?, r.get::<_, Option<String>>("skip_checks")?, json!({
+                "job_id": r.get::<_, String>("id")?, "batch_id": r.get::<_, String>("batch_id")?,
+                "client_batch_id": r.get::<_, Option<String>>("client_batch_id")?,
+                "path": r.get::<_, String>("path")?, "sha256": r.get::<_, Option<String>>("content_sha256")?,
+                "bytes": r.get::<_, Option<i64>>("content_bytes")?, "attempt": r.get::<_, i64>("attempts")?,
+                "issued": r.get::<_, i64>("finished")?
+            })))
+        })?;
+    let checks_ok = result["checks"].is_null() || result["checks"].as_array()
+        .is_some_and(|a| a.iter().all(Value::is_string));
+    let prereqs_ok = result["prereqs"].is_null() || result["prereqs"].as_array().is_some_and(|a| a.iter().all(|p| {
+        p.as_object().is_some_and(|o| o.len() == 3 && ["module", "path", "blob"].iter()
+            .all(|k| o.get(*k).is_some_and(Value::is_string)))
+    }));
+    let reason = if app.cfg.shadow_keys.contains(&owner) || skip.as_deref().is_some_and(|s| !s.is_empty())
+        || result["shadow"] == true || result["parity"] == "shadow" {
+        Some("shadow")
+    } else if !matches!(result["verdict"].as_str(), Some("accepted" | "rejected")) {
+        Some("verdict")
+    } else if !is_hex(&result["env_commit"], 40) {
+        Some("env_commit")
+    } else if !is_hex(&result["content_sha256"], 64) || !is_hex(&record["sha256"], 64)
+        || record["bytes"].as_i64().is_none_or(|n| n < 0) {
+        Some("content")
+    } else if !result["git_blob"].is_null() && !is_hex(&result["git_blob"], 40) {
+        Some("git_blob")
+    } else if !prereqs_ok { Some("prereqs")
+    } else if !checks_ok { Some("checks")
+    } else { None };
+    if let Some(reason) = reason {
+        result["receipt_skipped"] = json!(reason);
+        return Ok(());
+    }
+    for name in ["git_blob", "env_commit", "snapshot_commit", "prereqs", "lts_check_commit", "toolchain",
+        "engine", "leanfast_release", "checker_sha256", "parity", "checks", "verdict", "failed_check"] {
+        record[name] = result[name].clone(); // Absent checker metadata stays null.
+    }
+    // Scalar metadata must be strings or null; reject unexpected objects/arrays rather than signing file text.
+    if ["snapshot_commit", "lts_check_commit", "toolchain", "engine", "leanfast_release", "checker_sha256",
+        "parity", "failed_check"].iter().any(|k| !record[*k].is_null() && !record[*k].is_string())
+        || !receipt_integer_numbers(&record) {
+        result["receipt_skipped"] = json!("metadata");
+        return Ok(());
+    }
+    record["v"] = json!(1);
+    record["alg"] = json!("ed25519");
+    record["key_id"] = json!(signer.key_id);
+    record["expires"] = json!(record["issued"].as_i64().unwrap().saturating_add(app.cfg.receipt_ttl_s));
+    c.execute("INSERT INTO receipts(job_id, key_id, owner, record, sig, created) VALUES(?1,?2,?3,'','',?4)",
+        params![jid, signer.key_id, owner, record["issued"].as_i64().unwrap()])?;
+    let seq = c.last_insert_rowid();
+    record["seq"] = json!(seq);
+    // serde_json must use its default BTreeMap: see receipt_canonical_key_order below.
+    let record = serde_json::to_string(&record).expect("receipt JSON");
+    let sig = B64.encode(signer.key.sign(record.as_bytes()).to_bytes());
+    c.execute("UPDATE receipts SET record=?2, sig=?3 WHERE seq=?1", params![seq, record, sig])?;
+    result["receipt"] = json!({"record": record, "sig": sig, "key_id": signer.key_id, "seq": seq});
+    Ok(())
+}
+
 /// Records a try's result: the job's row, its event, a first_ok win (cancelling the others) and the batch's end, all
 /// in one transaction, so a crash never leaves a finished job without its event or an open batch with no open jobs.
 /// Nothing is recorded when the job is no longer running (cancelled meanwhile: that was recorded then).
@@ -1465,11 +1659,19 @@ fn record_result(app: &App, c: &mut Connection, job: &Claimed, mut result: Value
     if state != "running" {
         return Ok(());
     }
+    // Only this gateway may attach a receipt, including when signing is disabled.
+    if let Some(o) = result.as_object_mut() {
+        o.remove("receipt");
+        o.remove("receipt_skipped");
+    }
     result["attempt"] = json!(job.attempt);
     let verdict = result["verdict"].as_str().unwrap_or("fault").to_owned();
     let good = verdict == "accepted" || verdict == "rejected";
     let new_state = if good { "done" } else { "failed" };
+    shadow_mark(&job.skip, &mut result);
     finalize_job(&tx, jid, new_state, &result)?;
+    issue_receipt(app, &tx, jid, &mut result)?;
+    tx.execute("UPDATE jobs SET result=?2 WHERE id=?1", params![jid, result.to_string()])?;
     let data = json!({"job_id": jid, "id": job.client_id, "path": job.path, "state": new_state, "result": result});
     add_event(&tx, bid, if good { "job.done" } else { "job.failed" }, data)?;
     let mode: String = tx.query_row("SELECT mode FROM batches WHERE id=?1", [bid], |r| r.get(0))?;
@@ -1657,6 +1859,8 @@ async fn janitor(app: Shared) {
             let _ = c.execute("DELETE FROM outbox WHERE seq IN (SELECT seq FROM events WHERE created<?1)", [cut]);
             let _ = c.execute("DELETE FROM events WHERE created<?1", [cut]);
             let _ = c.execute("DELETE FROM batches WHERE state='done' AND created<?1", [cut]);
+            let receipt_cut = now_s().saturating_sub(app.cfg.receipt_keep_days.saturating_mul(86400));
+            let _ = c.execute("DELETE FROM receipts WHERE created<?1", [receipt_cut]);
             last_purge = Some(Instant::now());
         }
         let a = app.clone();
@@ -1718,6 +1922,9 @@ async fn main() {
         read_grants: parse_read_grants(&env("LTS_READ_GRANTS", "")),
         key_max_try: parse_key_max_try(&env("LTS_KEY_MAX_TRY_S", "")),
         shadow_keys: env("LTS_SHADOW_KEYS", "").split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned).collect(),
+        receipts: ReceiptSigner::load(receipt_key_path(|k| std::env::var(k).ok()).as_deref(), &env("LTS_RECEIPT_OLD_PUBKEYS", "")),
+        receipt_ttl_s: env("LTS_RECEIPT_TTL_S", "7776000").parse::<i64>().ok().filter(|n| *n > 0).unwrap_or(7776000),
+        receipt_keep_days: env("LTS_RECEIPT_KEEP_DAYS", "90").parse::<i64>().ok().filter(|n| *n > 0).unwrap_or(90),
         data: data.clone(),
     };
     let db = open_db_with(&data.join("lts.db"), cfg.kill.as_deref()).expect("database");
@@ -1729,6 +1936,8 @@ async fn main() {
     tokio::spawn(janitor(app.clone()));
     let router = Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/receipt-key", get(get_receipt_key))
+        .route("/v1/receipts/{seq}", get(get_receipt))
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/batches", post(post_batch))
         .route("/v1/batches/{id}", get(get_batch).delete(delete_batch))
@@ -1802,6 +2011,9 @@ mod tests {
             key_limits: parse_key_limits("rented:3:4"),
             read_grants: parse_read_grants("hosted:rented"),
             key_max_try: parse_key_max_try("rented:100, bad, x:5"),
+            receipts: None,
+            receipt_ttl_s: 7776000,
+            receipt_keep_days: 90,
         };
         new_app(cfg, HashMap::new(), open_db(&dir.join("lts.db")).unwrap())
     }
@@ -1822,6 +2034,229 @@ mod tests {
             lease_s: None,
             skip_checks: None,
         }
+    }
+
+    fn receipt_app(dir: &std::path::Path) -> Shared {
+        let mut app = app_with(dir, 1, 3600, 1800);
+        let seed_file = dir.join("receipt-test-seed");
+        std::fs::write(&seed_file, [7u8; 32]).unwrap();
+        // Exercise the LTS_RECEIPT_KEY_FILE override without mutating process-global env in parallel tests.
+        let path = receipt_key_path(|k| match k {
+            "LTS_RECEIPT_KEY_FILE" => Some(seed_file.to_string_lossy().into_owned()),
+            "CREDENTIALS_DIRECTORY" => Some(dir.join("unused-credentials").to_string_lossy().into_owned()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(path, seed_file);
+        let a = Arc::get_mut(&mut app).unwrap();
+        a.cfg.receipts = ReceiptSigner::load(Some(&path), "");
+        for reader in ["rented", "hosted", "stranger"] {
+            a.keys.insert(reader.into(), format!("receipt-test-{reader}").into_bytes());
+        }
+        app
+    }
+
+    fn receipt_result() -> Value {
+        json!({"verdict": "accepted", "env_commit": "a".repeat(40), "git_blob": "b".repeat(40),
+            "content_sha256": sha256_hex(b"theorem x : True := trivial"),
+            "prereqs": [{"module": "OMAStatements.S_example", "path": "statements/example.lean", "blob": "c".repeat(40)}],
+            "checks": ["shortest", "lint", "compile", "guard", "axioms"], "parity": "reviewed",
+            "toolchain": "lean-4.33.1-819816b2", "engine": "leanfast"})
+    }
+
+    #[test]
+    fn receipt_canonical_key_order() {
+        // Must fail if serde_json's preserve_order feature is enabled, even transitively.
+        let mut obj = serde_json::Map::new();
+        obj.insert("z".into(), json!(1));
+        obj.insert("a".into(), json!({"z": 2, "a": 3}));
+        assert_eq!(serde_json::to_string(&Value::Object(obj)).unwrap(), r#"{"a":{"a":3,"z":2},"z":1}"#);
+    }
+
+    #[test]
+    fn receipt_signature_bytes_sequence_and_purge() {
+        let dir = tmpdir();
+        let app = receipt_app(&dir);
+        let mut b = batch(files(2, "receipt"));
+        b.client_batch_id = Some("receipt-batch".into());
+        let (batch, _) = create_batch(&app, "rented", b).unwrap_or_else(|_| panic!());
+        let mut previous = 0;
+        let mut saved = Vec::new();
+        for verdict in ["accepted", "rejected"] {
+            let job = claimed(&app);
+            let mut result = receipt_result();
+            result["verdict"] = json!(verdict);
+            // A checker-supplied content hash cannot replace the authoritative saved job hash.
+            result["content_sha256"] = json!("f".repeat(64));
+            record_result(&app, &mut app.db.lock().unwrap(), &job, result).unwrap();
+            let (_, result) = result_of(&app, &job.jid);
+            let receipt = result["receipt"].clone();
+            let seq = receipt["seq"].as_i64().unwrap();
+            assert!(seq > previous);
+            previous = seq;
+            let record = receipt["record"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(record).unwrap();
+            let signature = ed25519_dalek::Signature::from_slice(&B64.decode(receipt["sig"].as_str().unwrap()).unwrap()).unwrap();
+            let verifying: VerifyingKey = app.cfg.receipts.as_ref().unwrap().key.verifying_key();
+            verifying.verify_strict(record.as_bytes(), &signature).unwrap();
+            let mut tampered = record.as_bytes().to_vec();
+            tampered[0] ^= 1;
+            assert!(verifying.verify_strict(&tampered, &signature).is_err());
+            assert_eq!(parsed["sha256"], json!(sha256_hex(&job.content)));
+            assert_eq!(parsed["bytes"], json!(job.content.len()));
+            assert_eq!(parsed["client_batch_id"], json!("receipt-batch"));
+            assert_eq!(parsed["attempt"], json!(job.attempt));
+            assert_eq!(parsed["expires"].as_i64().unwrap() - parsed["issued"].as_i64().unwrap(), 7776000);
+            assert_eq!(parsed["lts_check_commit"], Value::Null);
+            assert_eq!(parsed["snapshot_commit"], Value::Null);
+            assert!(receipt_integer_numbers(&parsed));
+            let c = app.db.lock().unwrap();
+            let finished: i64 = c.query_row("SELECT finished FROM jobs WHERE id=?1", [&job.jid], |r| r.get(0)).unwrap();
+            assert_eq!(parsed["issued"], json!(finished));
+            for _ in 0..2 {
+                let reread = c.query_row("SELECT * FROM jobs WHERE id=?1", [&job.jid], job_json).unwrap();
+                assert_eq!(reread["result"]["receipt"], receipt);
+                let fetched = receipt_view(&app, &c, "rented", seq).unwrap_or_else(|_| panic!());
+                assert_eq!(fetched["record"], receipt["record"]);
+                assert_eq!(fetched["sig"], receipt["sig"]);
+            }
+            assert!(receipt_view(&app, &c, "hosted", seq).is_ok());
+            assert_eq!(receipt_view(&app, &c, "stranger", seq).err().unwrap().status, StatusCode::NOT_FOUND);
+            saved.push((seq, receipt));
+        }
+        let c = app.db.lock().unwrap();
+        c.execute("DELETE FROM batches WHERE id=?1", [batch["batch_id"].as_str().unwrap()]).unwrap();
+        for (seq, receipt) in saved {
+            let fetched = receipt_view(&app, &c, "hosted", seq).unwrap_or_else(|_| panic!());
+            assert_eq!(fetched["record"], receipt["record"]);
+            assert_eq!(fetched["sig"], receipt["sig"]);
+        }
+    }
+
+    #[test]
+    fn receipt_skips_shadow_fault_and_invalid_metadata() {
+        let dir = tmpdir();
+        let app = receipt_app(&dir);
+        let cases = [
+            ("shadow", None, receipt_result(), "shadow"),
+            ("shadow", Some(vec!["shortest".to_owned()]), receipt_result(), "shadow"),
+            ("k", None, json!({"verdict": "fault"}), "verdict"),
+            ("k", None, json!({"verdict": "accepted"}), "env_commit"),
+            ("k", None, { let mut r = receipt_result(); r.as_object_mut().unwrap().remove("content_sha256"); r }, "content"),
+            ("k", None, { let mut r = receipt_result(); r["git_blob"] = json!("bad"); r }, "git_blob"),
+            ("k", None, { let mut r = receipt_result(); r["prereqs"] = json!([{"module": 7}]); r }, "prereqs"),
+            ("k", None, { let mut r = receipt_result(); r["checks"] = json!([7]); r }, "checks"),
+            ("k", None, { let mut r = receipt_result(); r["engine"] = json!(1.5); r }, "metadata"),
+        ];
+        for (i, (owner, skip, mut result, reason)) in cases.into_iter().enumerate() {
+            let mut b = batch(files(1, &format!("skip{i}")));
+            b.skip_checks = skip;
+            create_batch(&app, owner, b).unwrap_or_else(|_| panic!());
+            let job = claimed(&app);
+            result["receipt"] = json!({"record": "forged"});
+            record_result(&app, &mut app.db.lock().unwrap(), &job, result).unwrap();
+            let (_, stored) = result_of(&app, &job.jid);
+            assert!(stored.get("receipt").is_none());
+            assert_eq!(stored["receipt_skipped"], json!(reason));
+        }
+        let n: i64 = app.db.lock().unwrap().query_row("SELECT count(*) FROM receipts", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        // Missing optional checker fields become null; they are never invented.
+        create_batch(&app, "k", batch(files(1, "missing"))).unwrap_or_else(|_| panic!());
+        let job = claimed(&app);
+        record_result(&app, &mut app.db.lock().unwrap(), &job,
+            json!({"verdict": "accepted", "env_commit": "a".repeat(40),
+                "content_sha256": sha256_hex(b"theorem x : True := trivial")})).unwrap();
+        let (_, stored) = result_of(&app, &job.jid);
+        let record: Value = serde_json::from_str(stored["receipt"]["record"].as_str().unwrap()).unwrap();
+        for name in ["git_blob", "prereqs", "checks", "toolchain", "leanfast_release"] {
+            assert_eq!(record[name], Value::Null);
+        }
+    }
+
+    #[test]
+    fn receipt_transaction_rolls_back_with_result_event() {
+        let dir = tmpdir();
+        let app = receipt_app(&dir);
+        create_batch(&app, "k", batch(files(1, "atomic-receipt"))).unwrap_or_else(|_| panic!());
+        let job = claimed(&app);
+        app.db.lock().unwrap().execute_batch(
+            "CREATE TRIGGER receipt_fail_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'test'); END;"
+        ).unwrap();
+        assert!(record_result(&app, &mut app.db.lock().unwrap(), &job, receipt_result()).is_err());
+        let c = app.db.lock().unwrap();
+        let n: i64 = c.query_row("SELECT count(*) FROM receipts", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        let state: String = c.query_row("SELECT state FROM jobs WHERE id=?1", [&job.jid], |r| r.get(0)).unwrap();
+        assert_eq!(state, "running");
+    }
+
+    #[tokio::test]
+    async fn receipt_routes_and_public_key_shape() {
+        use tower::ServiceExt;
+        let dir = tmpdir();
+        let app = receipt_app(&dir);
+        let router = Router::new().route("/v1/receipt-key", get(get_receipt_key))
+            .route("/v1/receipts/{seq}", get(get_receipt))
+            .route("/v1/jobs/{id}", get(get_job)).with_state(app.clone());
+        let response = router.clone().oneshot(axum::http::Request::get("/v1/receipt-key")
+            .body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(value["alg"], json!("ed25519"));
+        assert_eq!(value["current"], value["keys"][0]["key_id"]);
+        assert_eq!(B64.decode(value["keys"][0]["pub_b64"].as_str().unwrap()).unwrap().len(), 32);
+        create_batch(&app, "rented", batch(files(1, "http-receipt"))).unwrap_or_else(|_| panic!());
+        let job = claimed(&app);
+        record_result(&app, &mut app.db.lock().unwrap(), &job, receipt_result()).unwrap();
+        let (_, stored) = result_of(&app, &job.jid);
+        let path = format!("/v1/receipts/{}", stored["receipt"]["seq"]);
+        let response = router.clone().oneshot(axum::http::Request::get(&path)
+            .body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // Each distinct signed reader request follows exactly GET /v1/jobs authentication.
+        for (reader, status) in [("rented", StatusCode::OK), ("hosted", StatusCode::OK), ("stranger", StatusCode::NOT_FOUND)] {
+            let ts = now_s().to_string();
+            let signature = sign(&app.keys[reader], &ts, "GET", &path, b"");
+            let response = router.clone().oneshot(axum::http::Request::get(&path)
+                .header("x-lf-key", reader).header("x-lf-timestamp", ts).header("x-lf-signature", signature)
+                .body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), status);
+        }
+        for offset in [1, 2] {
+            let path = format!("/v1/jobs/{}", job.jid);
+            let ts = (now_s() + offset).to_string();
+            let signature = sign(&app.keys["rented"], &ts, "GET", &path, b"");
+            let response = router.clone().oneshot(axum::http::Request::get(&path)
+                .header("x-lf-key", "rented").header("x-lf-timestamp", ts).header("x-lf-signature", signature)
+                .body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+            assert_eq!(value["result"]["receipt"], stored["receipt"]);
+        }
+        let off = app_with(&tmpdir(), 1, 3600, 1800);
+        let response = get_receipt_key(State(off)).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let value: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(value, json!({"error": "receipts off"}));
+    }
+
+    #[test]
+    fn receipt_key_loading_and_rotation() {
+        let dir = tmpdir();
+        assert!(ReceiptSigner::load(None, "").is_none());
+        assert!(ReceiptSigner::load(Some(&dir.join("absent")), "").is_none());
+        let path = dir.join("receipt-test-seed");
+        std::fs::write(&path, [1u8; 31]).unwrap();
+        assert!(ReceiptSigner::load(Some(&path), "").is_none());
+        std::fs::write(&path, [1u8; 32]).unwrap();
+        let old = SigningKey::from_bytes(&[2u8; 32]).verifying_key().to_bytes();
+        let old_id = sha256_hex(&old)[..16].to_owned();
+        let entry = format!("{old_id}:{}", B64.encode(old));
+        let signer = ReceiptSigner::load(Some(&path), &format!("{entry},{entry},bad:bad")).unwrap();
+        assert_eq!(signer.public_keys.len(), 2);
+        assert_eq!(signer.public_keys[1]["key_id"], json!(old_id));
+        assert_eq!(receipt_key_path(|k| (k == "CREDENTIALS_DIRECTORY").then(|| "/credentials".to_owned())),
+            Some(PathBuf::from("/credentials/verdict-key")));
     }
 
     #[test]
@@ -2093,6 +2528,9 @@ mod tests {
             key_limits: c.key_limits.clone(),
             read_grants: c.read_grants.clone(),
             key_max_try: c.key_max_try.clone(),
+            receipts: c.receipts.clone(),
+            receipt_ttl_s: c.receipt_ttl_s,
+            receipt_keep_days: c.receipt_keep_days,
         }
     }
 

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# lts-hourly (12-18): one summary line per hour in /var/log/lts-hourly.log (lts-hourly.timer, as root, read-only):
+# compare calls / cache hits / rate-limited (lts-ghcompare), verdicts, faults by reason, jobs per key, p50/p95 total.
+export PATH=/usr/bin:/bin LC_ALL=C
+q() { sqlite3 -readonly /srv/lts/api/lts.db "$1" 2>/dev/null; }
+W="j.created > strftime('%s','now')-3600"
+since=$(date -u -d '-1 hour' +%FT%TZ)
+calls=$(awk -v s="$since" '$1 >= s {n[$2]++} END {for (k in n) printf "%s=%d ", k, n[k]}' /var/lib/ltsgh/calls.log 2>/dev/null)
+verd=$(q "select group_concat(k||'='||n,' ') from (select coalesce(json_extract(j.result,'\$.verdict'),j.state) k, count(*) n from jobs j where $W group by k)")
+faults=$(q "select group_concat(k||' x'||n,'; ') from (select substr(json_extract(j.result,'\$.reason'),1,60) k, count(*) n from jobs j where $W and json_extract(j.result,'\$.verdict') not in ('accepted','rejected') group by k)")
+keys=$(q "select group_concat(k||'='||n,' ') from (select b.key_id k, count(*) n from jobs j join batches b on b.id=j.batch_id where $W group by k)")
+pct=$(q "select json_extract(j.result,'\$.total_ms') from jobs j where $W and j.result is not null order by 1" |
+      awk '{a[NR]=$1} END {if (NR) printf "p50=%dms p95=%dms n=%d", a[int((NR+1)/2)], a[int(NR*0.95+0.999)], NR; else printf "n=0"}')
+# (one line: control characters in stored reasons or key ids become spaces)
+c() { printf '%s' "$1" | tr '[:cntrl:]' ' '; }
+printf '%s compare[%s] verdicts[%s] faults[%s] keys[%s] total[%s]\n' "$(date -u +%FT%TZ)" "$(c "${calls% }")" "$(c "$verd")" \
+  "$(c "$faults")" "$(c "$keys")" "$(c "$pct")" >> /var/log/lts-hourly.log

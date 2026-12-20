@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# (12-18, lts-check-hz1) The full fetch of open-math-agents main into the blob-less /srv/lts/oma.git, apart from
+# lts-fcsync: GitHub takes ~12 min to build a pack that walks OMA's history, longer than any check can wait. Runs as lts
+# (lts-omafetch.service: low priority), one fetch at a time, uncapped (1 h at most), a minute apart; never holds
+# lts-fcsync's locks. refs/heads/main must keep a COMPLETE history (is-ancestor, lts-prebuild's git log): the fetch goes
+# to refs/full/main, and refs/heads/main moves there only when every commit down from it is local (checked in the
+# plain view, no lazy fetch). Negotiation from refs/heads/main only (it is complete; refs/tip/main's parents may be
+# missing).
+# (12-19, v2) --refmap= on every fetch. oma.git's configured refspec is +refs/heads/main:refs/heads/main, and git also
+# applies a configured refspec "opportunistically" when the command line names the same source: v1's fetch into
+# refs/full/main moved refs/heads/main as well, to a tip whose history was not yet local (seen 12-19 10:10 CET:
+# refs/heads/main = refs/full/main = dfbe4a1252, rev-list "Failed to traverse parents"). That broke the invariant above
+# and made the complete-only negotiation tip incomplete. --refmap= (empty) turns that update off.
+# (12-19, v2) The gap. lts-fcsync copies main's tip into oma.git as a depth-1 promisor pack. When this fetch then asks
+# for that tip, git finds it already local (a promisor repository counts missing parents as "can be fetched later"),
+# fetches nothing ("exit 0 in 0 s"), and the history below the tip stays incomplete. v1 answered every such gap with a
+# full --refetch: the whole history again (~1.05 M objects, 13-19 min, a full-history pack built at GitHub), every
+# ~15 min on 12-19 07:27-09:05Z, and "main checkout is behind" faults in between. v2 fills the gap instead: it asks for
+# the missing commits themselves by id (rev-list in the plain view names them: "Could not read <id>"), with the complete
+# refs/heads/main as the only "have", so GitHub sends just the commits between main and the tip; up to GAP_ROUNDS
+# rounds (a round can reveal the next missing commit further down), each fetch capped at 30 min, the full fetch at 1 h. Only when that fails is --refetch used, at most
+# once per 6 h (stamp $S/omafetch.refetch.last), logged as "REFETCH". LTS_OMAFETCH_ONCE=1: one cycle, then exit (tests).
+set -u
+R=${LTS_OMAFETCH_ROOT:-/srv/lts}; S=$R; [ -d "$R/state" ] && S=$R/state
+G=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$R/oma.git")
+V=(env GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.commitGraph=false -C "$S/oma-nolazy.git")
+GAP_ROUNDS=${LTS_OMAFETCH_GAP_ROUNDS:-8}; REFETCH_MIN_S=$(( 6 * 3600 )); STAMP=$S/omafetch.refetch.last
+# missing C: the ids of the commits the plain view cannot read below C (at most 200), one per line; empty = complete.
+# rev-list exits 0 on a missing commit in some cases, so its stderr decides; "MISSING?" if it failed and named none.
+missing() { local e ids
+  e=$("${V[@]}" rev-list --count "$1" 2>&1 >/dev/null) && [[ -z $e ]] && return 0
+  ids=$(grep -oE 'Could not read [0-9a-f]{40}' <<< "$e" | awk '{print $4}' | sort -u | head -200)
+  if [[ -n $ids ]]; then printf '%s\n' "$ids"; else echo "MISSING?"; fi; }
+complete_main() { "${G[@]}" update-ref refs/heads/main "$1"; }
+refetch_due() { local m; m=$(stat -c %Y "$STAMP" 2>/dev/null) || return 0; (( $(date +%s) - m >= REFETCH_MIN_S )); }
+refetch=''
+while :; do
+  t0=$SECONDS; how=fetch
+  # the stamp is written BEFORE the refetch; no stamp written, no refetch (the 6 h limit must hold across restarts)
+  if [[ -n $refetch ]] && ! touch "$STAMP" 2>/dev/null; then refetch=''; echo "REFETCH skipped: cannot write $STAMP"; fi
+  [[ -n $refetch ]] && { how=REFETCH; echo "REFETCH: the gap could not be filled by id: fetching main's whole history again (at most once per 6 h)"; }
+  timeout -k 10 3600 "${G[@]}" fetch -q --refmap= $refetch --negotiation-tip=refs/heads/main origin +refs/heads/main:refs/full/main; rc=$?
+  refetch=''
+  f=$("${G[@]}" rev-parse -q --verify refs/full/main 2>/dev/null)
+  if (( rc != 0 )) || [[ -z $f ]]; then st="failed"
+  else
+    m=$(missing "$f"); rounds=0
+    # fill the gap by id: the missing commits are wanted, the complete main is the only have
+    while [[ -n $m && $m != "MISSING?" ]] && (( rounds < GAP_ROUNDS )); do
+      rounds=$(( rounds + 1 ))
+      # shellcheck disable=SC2086  # one id per word
+      timeout -k 10 1800 "${G[@]}" fetch -q --refmap= --no-tags --no-write-fetch-head --negotiation-tip=refs/heads/main origin $m || break
+      m=$(missing "$f")
+    done
+    if [[ -z $m ]]; then
+      if complete_main "$f"; then st="main ${f:0:10} (complete)"; (( rounds > 0 )) && st="main ${f:0:10} (complete, gap filled by id in $rounds round(s))"
+      else st="history complete at ${f:0:10} but refs/heads/main could not be updated"; fi
+    elif refetch_due; then refetch=--refetch; st="history below ${f:0:10} still incomplete after $rounds round(s) by id ($(head -1 <<< "$m" | cut -c1-12)…): --refetch next"
+    else st="history below ${f:0:10} still incomplete after $rounds round(s) by id; a --refetch ran within 6 h: trying by id again next"; fi
+  fi
+  echo "full $how: exit $rc in $(( SECONDS - t0 )) s; $st"
+  [[ ${LTS_OMAFETCH_ONCE:-} == 1 ]] && exit 0
+  sleep 60
+done

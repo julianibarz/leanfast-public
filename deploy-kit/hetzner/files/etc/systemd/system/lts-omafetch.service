@@ -1,0 +1,18 @@
+[Unit]
+Description=full fetch of open-math-agents main into /srv/lts/oma.git (slow at GitHub; lts-fcsync keeps the tip meanwhile)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=lts
+Group=lts
+ExecStart=/srv/lts/bin/lts-omafetch
+Restart=always
+RestartSec=60
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=8G
+
+[Install]
+WantedBy=multi-user.target

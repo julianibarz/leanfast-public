@@ -26,9 +26,36 @@ REPO=$R/oma.git FCM=$S/fcmain SNAP=$S/snap
 HERE=$(dirname "$(readlink -f "$0")")
 G=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$REPO")
 GNL=(env GIT_NO_LAZY_FETCH=1 "${G[@]}")
+# (12-18, lts-check-hz1) git 2.43 (Ubuntu 24.04) ignores GIT_NO_LAZY_FETCH: a lookup of a missing commit lazy-fetched its
+# whole history. NOLAZY: a plain repo on oma.git's objects and refs (not a partial clone): a missing object is an error
+# there, never a fetch. Every read-only lookup here and in lts-check goes through it.
+NOLAZY=$S/oma-nolazy.git
+if [ ! -d "$NOLAZY" ]; then
+  t=$(mktemp -d "$S/.nolazy.XXXXXX")
+  git init -q --bare "$t/v" && rm -rf "$t/v/objects" "$t/v/refs" && ln -s "$REPO/objects" "$t/v/objects" &&
+    ln -s "$REPO/refs" "$t/v/refs" && ln -s "$REPO/packed-refs" "$t/v/packed-refs" && mv -T "$t/v" "$NOLAZY" || true
+  rm -rf "$t"
+fi
+[ -f "$NOLAZY/HEAD" ] && [ -L "$NOLAZY/objects" ] || { echo "no oma-nolazy.git view" >&2; exit 1; }
+GNL=(env GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.commitGraph=false -C "$NOLAZY")
 NEED=${LTS_FCSYNC_NEED:-}; [[ $NEED =~ ^[0-9a-fA-F]{7,64}$ ]] || NEED=''
-# on_main C: commit C is local and on main
-on_main() { local c; c=$("${GNL[@]}" rev-parse -q --verify "$1^{commit}" 2>/dev/null) && "${GNL[@]}" merge-base --is-ancestor "$c" refs/heads/main 2>/dev/null; }
+# on_main C: commit C is local and on main: on the fully fetched main (refs/heads/main, lts-omafetch), or on the tip
+# (refs/tip/main, fetch_main). The tip's history may be missing (depth 1): a walk that meets a missing commit fails,
+# so an ancestry we cannot verify is "not on main" (the check faults), never a pass.
+on_main() { local c; c=$("${GNL[@]}" rev-parse -q --verify "$1^{commit}" 2>/dev/null) &&
+  { "${GNL[@]}" merge-base --is-ancestor "$c" refs/heads/main 2>/dev/null ||
+    "${GNL[@]}" merge-base --is-ancestor "$c" refs/tip/main 2>/dev/null; }; }
+# gh_on_tip NEED (12-18, F2): GitHub's compare (lts-ghcompare, user ltsgh) says NEED is our tip or in its history: the
+# tip is a depth-1 clone, so this cannot be seen locally until the full fetch (minutes) catches up. Full commits only.
+gh_on_tip() { local t; [[ $1 =~ ^[0-9a-f]{40}$ ]] || return 1
+  t=$("${GNL[@]}" rev-parse -q --verify "refs/tip/main^{commit}" 2>/dev/null) || return 1
+  [[ $t == "$1" ]] && return 0
+  timeout -k 2 40 sudo -n -u ltsgh /srv/lts/bin/lts-ghcompare "$1" "$t" </dev/null >/dev/null 2>&1; }
+# newest_main: the tip unless it is on the fully fetched main's history (then main is as new or newer)
+newest_main() { local m t
+  m=$("${GNL[@]}" rev-parse -q --verify "refs/heads/main^{commit}") || return 1
+  t=$("${GNL[@]}" rev-parse -q --verify "refs/tip/main^{commit}" 2>/dev/null) || { echo "$m"; return 0; }
+  if [[ $t == "$m" ]] || "${GNL[@]}" merge-base --is-ancestor "$t" "$m" 2>/dev/null; then echo "$m"; else echo "$t"; fi; }
 # trees C: the four trees a snapshot is made of
 trees() { "${GNL[@]}" ls-tree "$1" -- tools data statements reductions; }
 # same_trees A B: both readable and equal
@@ -61,8 +88,30 @@ if [ -z "$(find "$S/.worksweep" -mmin -10 2>/dev/null)" ]; then touch "$S/.works
 # fetch outside the locks (a slow GitHub fetch must not hold up checks)
 # fetch_main S: one fetch of main, cut at S s (120 at most); logs how long it took (the timer's go to the journal);
 # stamps $REPO/fetch.last when it ends, success or not (a check that waited on the lock skips a fetch that just ran)
-fetch_main() { local t0=$SECONDS rc=0 s=${1:-120}; (( s > 120 )) && s=120
-  timeout -k 5 "$s" "${G[@]}" fetch -q origin || rc=$?
+# (12-18, lts-check-hz1) GitHub needs ~12 min to build any pack that walks OMA's history (348k commits): that full
+# fetch runs apart (lts-omafetch, low priority, uncapped). Here only main's tip: a fresh depth-1 clone (~2 s, no haves),
+# its pack copied into oma.git (a promisor pack: the tip's parents may be missing until the full fetch brings them), and
+# refs/tip/main set to it. A snapshot is made from that exact commit's trees (git archive, below).
+fetch_main() { local t0=$SECONDS rc=0 s=${1:-120} t tip p b n; (( s > 120 )) && s=120
+  t=$(mktemp -d "$REPO/.tip.XXXXXX") || return 1
+  if timeout -k 5 "$s" git -c core.hooksPath=/dev/null clone -q --bare --single-branch --branch main --depth 1 \
+       --filter=blob:none "$("${G[@]}" config remote.origin.url)" "$t/t.git" &&
+     tip=$(git -C "$t/t.git" rev-parse -q --verify "refs/heads/main^{commit}") && [[ $tip =~ ^[0-9a-f]{40}$ ]]; then
+    if ! "${GNL[@]}" cat-file -e "$tip^{tree}" 2>/dev/null; then
+      for p in "$t/t.git"/objects/pack/pack-*.pack; do
+        b=${p%.pack}; n=${b##*/}; P=$REPO/objects/pack/$n
+        [ -e "$b.promisor" ] && [ -e "$b.idx" ] || { rc=1; break; }   # (a promisor pack only: parents may be missing)
+        [ -e "$P.idx" ] && continue                                     # (same name, same content: there already)
+        # staged, then renamed (never a partial file under a pack's name); pack, promisor and rev first, index last
+        for x in pack promisor rev idx; do
+          [ -e "$b.$x" ] || continue
+          cp "$b.$x" "$REPO/objects/pack/.$n.$x.tmp" && mv -f "$REPO/objects/pack/.$n.$x.tmp" "$P.$x" || { rc=1; break 2; }
+        done
+      done
+    fi
+    (( rc == 0 )) && "${GNL[@]}" cat-file -e "$tip^{tree}" && "${G[@]}" update-ref refs/tip/main "$tip" || rc=1
+  else rc=1; fi
+  rm -rf "$t"
   touch "$REPO/fetch.last" 2>/dev/null || true
   echo "fetch: exit $rc in $(( SECONDS - t0 )) s${NEED:+ (need $NEED)}" >&2; return "$rc"; }
 # fetched_recently: a fetch (anyone's) ended less than 10 s ago
@@ -80,11 +129,11 @@ elif [[ -n $NEED ]]; then
   while :; do
     left=$(( end - SECONDS ))
     (( left >= 2 )) && flock -w "$left" 4 || busy
-    if on_main "$NEED"; then flock -u 4; break; fi
+    if on_main "$NEED" || gh_on_tip "$NEED"; then flock -u 4; break; fi
     left=$(( end - SECONDS ))
     if ! fetched_recently && (( left >= 2 )); then fetch_main "$left" || true; fi
     flock -u 4
-    on_main "$NEED" && break
+    { on_main "$NEED" || gh_on_tip "$NEED"; } && break
     (( end - SECONDS > pause + 2 )) || busy
     sleep "$pause"; pause=$(( pause * 2 ))
   done
@@ -104,7 +153,7 @@ if [ ! -d "$SNAP" ]; then
   exec 9>"$S/fcmain.lock"; lock 9
   main=$("${G[@]}" rev-parse refs/heads/main)
   [ "$(cat "$FCM/.oma-main" 2>/dev/null)" = "$main" ] && [ -e "$S/omamain/.git" ] && exit 0
-  "${G[@]}" archive --format=tar "$main" statements reductions | python3 -I -c '
+  timeout -k 5 "${LTS_FCSYNC_ARCHIVE_S:-600}" "${G[@]}" archive --format=tar "$main" statements reductions | python3 -I -c '
 import os, re, sys, tarfile
 root = sys.argv[1]
 seen = {"OMAStatements": 0, "OMAReductions": 0}
@@ -138,7 +187,7 @@ fi
 
 # ---- snapshots ----
 exec 8>"$S/fcsync.lock"; lock 8
-main=$("${G[@]}" rev-parse refs/heads/main)
+main=$(newest_main)
 [[ $main =~ ^[0-9a-f]{40}$ ]] || { echo "bad main: $main" >&2; exit 1; }
 # migration from the legacy layout (once; see PINNING.md): the in-place workspace becomes the base of the first
 # snapshot, the omamain worktree is set aside
@@ -191,9 +240,18 @@ if [ "$CUR" != "$NEW" ]; then
     done
     mkdir -p "$T/.oma" "$T/.lake/build"
     have=(); for d in tools data statements reductions; do
-      [ -n "$("${G[@]}" ls-tree "$main" -- "$d")" ] && have+=("$d"); done
+      [ -n "$("${GNL[@]}" ls-tree "$main" -- "$d")" ] && have+=("$d"); done
     # (set -e, pipefail: a failed archive or update stops the run before the flip; the .new dir goes next run)
-    "${G[@]}" archive --format=tar "$main" "${have[@]}" | python3 -I "$HERE/lts-snap" update "$T" > "$T.stats"
+    # (12-18) the new blobs in ONE fetch (archive would lazy-fetch them one by one: 5 min under GitHub throttling, with
+    # the lock held); what is still missing after it, archive fetches itself
+    "${GNL[@]}" ls-tree -r "$main" -- "${have[@]}" | awk '$2 == "blob" {print $3}' |
+      "${GNL[@]}" cat-file --batch-check 2>/dev/null | awk '$2 == "missing" {print $1}' > "$T.miss" || true
+    if [ -s "$T.miss" ]; then
+      timeout -k 5 300 "${G[@]}" -c fetch.negotiationAlgorithm=noop fetch -q --no-tags --no-write-fetch-head \
+        --filter=blob:none --stdin origin < "$T.miss" || echo "blob prefetch failed ($(wc -l < "$T.miss") blobs)" >&2
+    fi; rm -f "$T.miss"
+    # (bounded: the archive lazy-fetches the tip's new blobs; a hung fetch must not hold the lock for good)
+    timeout -k 5 "${LTS_FCSYNC_ARCHIVE_S:-600}" "${G[@]}" archive --format=tar "$main" "${have[@]}" | python3 -I "$HERE/lts-snap" update "$T" > "$T.stats"
     # every shared file read-only (Lake rewrites some outputs in place; a rebuild must fail, never write through a link)
     find "$T" -path "$T/.lake/config" -prune -o -path "$T/.lake/packages" -prune -o -type f -perm /222 -exec chmod a-w {} +
     mkdir "$T/.lts"; : > "$T/.lts/use.lock"; : > "$T/.lts/build.lock"; chmod 644 "$T/.lts/use.lock" "$T/.lts/build.lock"

@@ -46,9 +46,102 @@ tm_json() { local k o=''; now_ms; TM[total_ms]=$(( NOW - T0 ))
 ST=/srv/lts; [ -d /srv/lts/state ] && ST=/srv/lts/state
 export LEANFAST_LOCAL=/var/lib/leanfast/config LEANFAST_SOCKET=/run/leanfast/leanfastd.sock
 ENV_COMMIT='' ENV_PINNED=false SNAPC=''
+GIT_BLOB='' LTS_CHECK_COMMIT=''
+TOOLCHAIN=lean-4.33.1-819816b2
 # (every answer carries env_commit, env_pinned and, when it differs from env_commit, snapshot_commit; and the timings)
+# Prerequisites are resolved only for the final answer, from its final snapshot (a build can re-pin).
+# Reverse the exact S_/R_ + non-alnum -> _ module mapping; ambiguous names fail closed.
+prereqs_json() {
+  [[ -n ${W:-} && -f $W/receipt-imports.json ]] || { echo null; return; }
+  local imports; imports=$(cat "$W/receipt-imports.json")
+  [[ $imports == '[]' || $imports == null ]] && { echo "$imports"; return; }
+  [[ ${SNAPC:-} =~ ^[0-9a-f]{40}$ ]] || { echo null; return; }
+  "${OMA_NL[@]}" ls-tree -r -z "$SNAPC" -- statements reductions > "$W/receipt-tree" 2>/dev/null ||
+    { echo null; return; }
+  python3 -I - "$W/receipt-imports.json" "$W/receipt-tree" <<'PY_RECEIPT_TREE'
+import json, re, sys
+try:
+    modules = json.load(open(sys.argv[1], encoding="utf-8"))
+    wanted, found = set(modules), {}
+    for entry in open(sys.argv[2], "rb").read().split(b"\0"):
+        if not entry:
+            continue
+        meta, path = entry.split(b"\t", 1)
+        mode, kind, blob = meta.decode("ascii").split()
+        path = path.decode("utf-8")
+        parts = path.split("/")
+        if len(parts) != 2 or not parts[1].endswith(".lean") or kind != "blob":
+            continue
+        lib, prefix = {"statements": ("OMAStatements", "S_"), "reductions": ("OMAReductions", "R_")}[parts[0]]
+        module = lib + "." + prefix + re.sub(r"[^A-Za-z0-9]", "_", parts[1][:-5])
+        if module in wanted:
+            if module in found or not re.fullmatch(r"[0-9a-f]{40}", blob):
+                raise ValueError("ambiguous or invalid blob")
+            found[module] = {"module": module, "path": path, "blob": blob}
+    if set(found) != wanted:
+        raise ValueError("missing import")
+    encoded = json.dumps([found[m] for m in sorted(found)], separators=(",", ":"))
+    # Metadata must not threaten fit's 4 MiB output limit or Linux's argument size cap.
+    print(encoded if len(encoded.encode("utf-8")) <= 262144 else "null")
+except (OSError, ValueError, KeyError, TypeError):
+    print("null")
+PY_RECEIPT_TREE
+}
+# F4 identity (v2): sha256 of path, engine, release, options, main's tools/ tree, the formal-conjectures commit (the
+# prebuilt FC/Mathlib libraries on LEAN_PATH), and for each of the file's resolved prerequisites (the receipt's prereqs
+# list, from the pinned snapshot) its module, blob and Lake depHash from the workspace's .trace (Lake's hash over the
+# module's source and all of its imports, transitively), then the file bytes as run. Main's whole statements/reductions
+# trees are NOT in it: they move with every landing, so a re-sent file never matched (v1). Prints nothing (no record,
+# no suppression) when the prerequisites do not resolve (prereqs null), a trace is missing, or a read fails.
+f4_tid() {
+  local prq lst tools m b d
+  [[ -r ${RUNF:-} && ${FC_REV:-} =~ ^[0-9a-f]{40}$ && -n ${FCM:-} ]] || return 0
+  prq=$(prereqs_json) || return 0
+  lst=$(jq -r 'if type == "array" then sort_by(.module) | .[] | "\(.module) \(.blob)" else "NULL" end' <<< "$prq" 2>/dev/null) || return 0
+  [[ $lst == NULL ]] && return 0
+  local deps=()
+  while read -r m b; do
+    [[ -z $m ]] && continue
+    [[ $m =~ ^OMA(Statements|Reductions)\.[A-Za-z0-9_]+$ && $b =~ ^[0-9a-f]{40}$ ]] || return 0
+    d=$(jq -r '.depHash // empty' "$FCM/.lake/build/lib/lean/${m//.//}.trace" 2>/dev/null) || return 0
+    [[ $d =~ ^[0-9a-f]{8,128}$ ]] || return 0
+    deps+=("$m $b $d")
+  done <<< "$lst"
+  # (v3, 12-19: main's tools/ tree left out: it changes many times a day (40 commits on 12-19) and is not an input
+  # of the Lean run, which depends on the file, its deps' depHashes, the FC commit, toolchain, release and options)
+  { printf '%s\0' "f4v3" "$P" "$ENGINE" "${REL:-}" "${TOOLCHAIN:-}" "${OPTS_ENGINE:-}" ${LOPTS[@]+"${LOPTS[@]}"}
+    printf '%s\0' "fc $FC_REV" "deps ${#deps[@]}" ${deps[@]+"${deps[@]}"}; cat "$RUNF" || echo "FAIL-$$-$RANDOM"; } |
+    sha256sum | cut -c1-64
+}
+# f4_record BUDGET [N]: record a timeout of this input N times (default 1). (12-19, memory loops) A timeout after
+# leanfastd stopped this very check for its memory and retried it ("check K (<our file>): retry started" in its log at or
+# after our start, to the millisecond), or an exit 3 (stopped for its own memory, N=2), counts twice: the next run of the
+# same input is refused at once instead of the third. Those loops restart leanfastd for every check on the box; a plain
+# slow timeout still needs two. Only when no other job used our content dir while we did (its .f4users list is just us:
+# another job's retries of the same path cannot be told apart); else, or with no log, one record (the v2 rule).
+f4_record() {
+  local n=${2:-1} lg=/var/lib/leanfast/state/log/leanfastd.log t st
+  if (( n == 1 )) && [[ $ENGINE == leanfast && -n ${RUNF:-} && -n ${CD:-} && -n ${F4ME:-} && $RUNF == "$CD/"* ]] &&
+     [[ $(cat "$CD/.f4users" 2>/dev/null) == "$F4ME" ]]; then
+    st="$(date -u -d "@$(( s / 1000000000 ))" +%FT%T).$(printf %03d $(( s / 1000000 % 1000 )))Z"
+    if { grep -aF -- "($RUNF): retry started" "$lg" 2>/dev/null || true; grep -aF -- "($RUNF): retry started" "$lg.1" 2>/dev/null || true; } |
+         awk -v s="$st" '$1 >= s {f=1} END {exit !f}' &&
+       [[ $(cat "$CD/.f4users" 2>/dev/null) == "$F4ME" ]]; then n=2; fi   # (again: nobody joined while we read the log)
+  fi
+  t=$(date +%s); for (( ; n > 0; n-- )); do echo "$t $1" >> "$TOD/$TID" 2>/dev/null; done
+}
+# f4_count FILE BUDGET NOW: earlier timeouts in FILE within 6 h before NOW whose budget was at least 90% of BUDGET
+# (exactly two numeric fields; a time after NOW does not count)
+f4_count() {
+  awk -v t=$(( $3 - 21600 )) -v n="$3" -v b="$2" 'NF == 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 >= t && $1 <= n && $2 * 10 >= b * 9' "$1" 2>/dev/null | wc -l
+}
 envj() { jq -nc --arg ec "${ENV_COMMIT:-}" --arg sc "${SNAPC:-}" --argjson ep "$ENV_PINNED" --argjson tm "$(tm_json)" --argjson sh "${SHADOW:-false}" \
+  --arg gb "${GIT_BLOB:-}" --arg tc "$TOOLCHAIN" --arg lc "${LTS_CHECK_COMMIT:-}" \
+  --arg lr "$( [[ ${ENGINE:-} == leanfast ]] && printf %s "${REL##*/}" )" --slurpfile pq <(prereqs_json) \
   '(if $ec != "" then {env_commit: $ec} else {} end) + {env_pinned: $ep}
+   + {git_blob: (if $gb == "" then null else $gb end), prereqs: $pq[0], toolchain: $tc,
+      lts_check_commit: (if $lc == "" then null else $lc end),
+      leanfast_release: (if $lr == "" then null else $lr end)}
    + (if $sc != "" and $sc != $ec then {snapshot_commit: $sc} else {} end) + $tm
    + (if $sh then {shadow: true, parity: "shadow"} else {} end)'; }
 # Text of unbounded size (Lean's log, lint's errors, a reason naming them, the axioms) goes to jq through a pipe
@@ -68,12 +161,12 @@ def fit1($n): (if has("reason") then .reason |= cut($n) else . end)
   | (if has("lint_errors") then .lint_errors |= cutl($n) else . end) | (if has("axioms") then .axioms |= cutl($n) else . end);
 def fit: fit1(262144) | if (tojson | utf8bytelength) > 3670016 then fit1(16384) | (if has("log") then .log |= cut(65536) else . end) else . end;
 '
-fault() { jq -nc --rawfile r <(printf %s "$1") --rawfile log <(printf %s "${2:-}") --argjson env "$(envj)" "$JQFIT"'{verdict: "fault", reason: $r}
-  + (if $log != "" then {log: $log} else {} end) + $env | fit'; exit 0; }
+fault() { jq -nc --rawfile r <(printf %s "$1") --rawfile log <(printf %s "${2:-}") --slurpfile env <(envj) "$JQFIT"'{verdict: "fault", reason: $r}
+  + (if $log != "" then {log: $log} else {} end) + $env[0] | fit'; exit 0; }
 # a limit reached: still "fault", flagged so the caller can tell it from other faults
-tfault() { jq -nc --rawfile r <(printf %s "$1") --argjson s "$2" --arg ph "$3" --rawfile log <(printf %s "${4:-}") --argjson env "$(envj)" \
+tfault() { jq -nc --rawfile r <(printf %s "$1") --argjson s "$2" --arg ph "$3" --rawfile log <(printf %s "${4:-}") --slurpfile env <(envj) \
   "$JQFIT"'{verdict: "fault", reason: $r, timed_out: true, timeout_s: $s, timeout_phase: $ph}
-   + (if $log != "" then {log: $log} else {} end) + $env | fit'; exit 0; }
+   + (if $log != "" then {log: $log} else {} end) + $env[0] | fit'; exit 0; }
 # conf NAME DEFAULT: the content of root's configuration file /srv/lts/NAME (DEFAULT when there is none or it is empty:
 # an empty root-owned placeholder counts as absent), trusted only
 # when it is a regular file (no symlink) owned by root and writable by root alone; anything else is a fault (lts, whose
@@ -95,6 +188,7 @@ conf leanfast_rel /opt/leanfast/0.2.0-rc9t-opts1; REL=$CONF
 # statements/reductions engine: leanfast (default) or stock; rollback = put "stock" in /srv/lts/opts_engine (root-owned)
 conf opts_engine leanfast; OPTS_ENGINE=${LTS_OPTS_ENGINE:-$CONF}
 conf lean_path_fcmain ''; LEAN_PATH_FCMAIN=$CONF
+conf lts_check_commit ''; LTS_CHECK_COMMIT=$CONF
 # main's tools/check.sh versions this script was reviewed against (see the version pin below)
 conf parity_checksh ''; PARITY_SHAS=$CONF; [[ -n $PARITY_SHAS ]] && HAVE_PARITY=1 || HAVE_PARITY=0
 # the formal-conjectures commit the workspace's FC sources and builds are at (every snapshot inherits them from the
@@ -211,6 +305,105 @@ trap cleanup EXIT
 echo $$ > "$W/pid"   # lts-kill stops this process tree
 head -c 2097153 > "$W/$B"
 (( $(stat -c %s "$W/$B") <= 2097152 )) || fault "file larger than 2 MiB"
+# Hash the exact submitted bytes, before lint staging or audit/guard insertion. No repository is needed.
+GIT_BLOB=$(git hash-object --stdin --no-filters < "$W/$B" 2>/dev/null) || GIT_BLOB=''
+[[ $GIT_BLOB =~ ^[0-9a-f]{40}$ ]] || GIT_BLOB=''
+# Parse once; preserve null for a header we cannot identify safely (including nested comments).
+python3 -I - "$W/$B" > "$W/receipt-imports.json" <<'PY_RECEIPT_IMPORTS'
+import json, re, sys
+ID_CHAR = "A-Za-z0-9_'!?\u00c0-\U0010ffff"
+SEG = "(?:«[^»\n]*»|[A-Za-z_\u00c0-\U0010ffff][" + ID_CHAR + "]*)"
+MOD_NAME = re.compile(SEG + "(?:\\." + SEG + ")*")
+KEYWORD = re.compile("(module|prelude|public|meta|import|all)(?![" + ID_CHAR + ".])")
+
+
+def header(text):
+    # Conservative Lean header parser: uncertainty produces null metadata.
+
+    i, n, out, start = 0, len(text), [], True
+    if text.startswith("\ufeff"):
+        return out, False
+
+    def skip(i):
+        while i < n:
+            c = text[i]
+            if c in " \r\n":
+                i += 1
+            elif c == "\t":
+                return None
+            elif text.startswith("--", i):
+                j = text.find("\n", i)
+                i = n if j < 0 else j + 1
+            elif text.startswith("/-", i) and not text.startswith(("/--", "/-!"), i):
+                depth, i = 1, i + 2
+                while i < n and depth:
+                    if text.startswith("-/", i):
+                        depth, i = depth - 1, i + 2
+                    elif text.startswith("/-", i):
+                        depth, i = depth + 1, i + 2
+                    else:
+                        i += 1
+                if depth:
+                    return None
+            else:
+                break
+        return i
+
+    def kw(i, word):
+        m = KEYWORD.match(text, i)
+        return m.end() if m and m.group(1) == word else None
+
+    i = skip(i)
+    if i is None:
+        return out, False
+    if kw(i, "module") is not None:
+        i = skip(kw(i, "module"))
+    if i is not None and kw(i, "prelude") is not None:
+        i = skip(kw(i, "prelude"))
+    while True:
+        if i is None:
+            return out, False
+        if text.startswith("/--/", i):
+            return out, False
+        j = i
+        for word in ("public", "meta"):
+            e = kw(j, word)
+            if e is not None:
+                j = skip(e)
+                if j is None:
+                    return out, False
+        e = kw(j, "import")
+        if e is None:
+            return out, True   # the first command: the header ends here
+        j = skip(e)
+        if j is None:
+            return out, False
+        e = kw(j, "all")
+        if e is not None:
+            j = skip(e)
+            if j is None:
+                return out, False
+        m = MOD_NAME.match(text, j)
+        if not m:
+            return out, False
+        e = m.end()
+        if e < n and not (text[e] in " \r\n" or text.startswith(("--", "/-"), e)):
+            return out, False
+        out.append(m.group(0))
+        i = skip(e)
+
+
+try:
+    modules, sure = header(open(sys.argv[1], encoding="utf-8").read())
+    # «quoted» name segments are legal Lean but are not normalized here: any such import makes prereqs unknown (null)
+    if any("«" in m or "»" in m for m in modules):
+        sure = False
+    oma = sorted({m for m in modules if m.startswith(("OMAStatements.", "OMAReductions."))})
+    print(json.dumps(oma, separators=(",", ":")) if sure else "null")
+except (OSError, UnicodeError, ValueError):
+    print("null")
+PY_RECEIPT_IMPORTS
+
 
 # oma_commit: the caller compiled against this main commit (REQ); the check must run against a main commit that
 # contains it. Our snapshot's commit contains it (equal or a descendant): fine. Or REQ is on our (fetched) main and its
@@ -222,17 +415,55 @@ head -c 2097153 > "$W/$B"
 # fetch here (the repo is blob-less; a commit we lack is the sync's to fetch).
 OMA_GIT=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C /srv/lts/oma.git)
 OMA_NL=(env GIT_NO_LAZY_FETCH=1 "${OMA_GIT[@]}")
+# (12-18, lts-check-hz1) Ubuntu 24.04's git 2.43 ignores GIT_NO_LAZY_FETCH (2.44+): a lookup of a commit we lack
+# lazy-fetched it, i.e. its whole history from GitHub (a check hung 40 min). oma-nolazy.git (lts-fcsync makes it) is a
+# plain repo on oma.git's objects and refs, not a partial clone: a missing object is an error there, never a fetch.
+OMA_NL=(env GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.commitGraph=false -C "$ST/oma-nolazy.git")
+[ -f "$ST/oma-nolazy.git/HEAD" ] && [ -L "$ST/oma-nolazy.git/objects" ] || fault "server: no oma-nolazy.git view (lts-fcsync makes it)"
+# newest_main: refs/tip/main (lts-fcsync: main's tip, depth 1) when it is not on the fully fetched main's history (whose
+# history is complete: lts-omafetch), i.e. when it is newer (main is never rewritten); else refs/heads/main
+newest_main() { local m t
+  m=$("${OMA_NL[@]}" rev-parse -q --verify "refs/heads/main^{commit}" 2>/dev/null) || return 1
+  t=$("${OMA_NL[@]}" rev-parse -q --verify "refs/tip/main^{commit}" 2>/dev/null) || { echo "$m"; return 0; }
+  if [[ $t == "$m" ]] || "${OMA_NL[@]}" merge-base --is-ancestor "$t" "$m" 2>/dev/null; then echo "$m"; else echo "$t"; fi; }
 same_trees() { local a b
   a=$("${OMA_NL[@]}" ls-tree "$1" -- tools data statements reductions 2>/dev/null) &&
   b=$("${OMA_NL[@]}" ls-tree "$2" -- tools data statements reductions 2>/dev/null) && [[ $a == "$b" ]]; }
-resolve_req() { local full
-  full=$("${OMA_NL[@]}" rev-parse -q --verify "$REQ_COMMIT^{commit}" 2>/dev/null) || return 1
-  [[ $full =~ ^[0-9a-f]{40}$ && $SNAPC =~ ^[0-9a-f]{40}$ ]] || return 1
-  "${OMA_NL[@]}" merge-base --is-ancestor "$full" "$SNAPC" 2>/dev/null && return 0
-  # (legacy layout: the files change in place, no snapshot to vouch for)
+# gh_ancestor REQ HEAD (12-18): REQ is HEAD or an ancestor of it on open-math-agents by GitHub's compare API, asked by
+# lts-ghcompare as user ltsgh (sudo; it alone owns the proof cache and reads the token: lts can do neither). For
+# ancestry we cannot see here: a commit not fetched yet (the full fetch takes minutes at GitHub), or a hole in the local
+# history. Full commits only; HEAD must be main's own (our tip, or on the fully fetched main). Anything but exit 0 of
+# the helper (API error, rate limit, other answer, sudo refused): false, the check faults.
+gh_ancestor() { local req=$1 head=$2
+  [[ $req =~ ^[0-9a-f]{40}$ && $head =~ ^[0-9a-f]{40}$ ]] || return 1
+  # (12-18, F1) or a ready snapshot of it: lts-fcsync makes snapshots only of main tips it fetched, and a newer tip
+  # must not unseat the snapshot a check is already pinned to (that made 8 checks fault at 10:47Z)
+  [[ $head == "$("${OMA_NL[@]}" rev-parse -q --verify "refs/tip/main^{commit}" 2>/dev/null)" ]] ||
+    "${OMA_NL[@]}" merge-base --is-ancestor "$head" refs/heads/main 2>/dev/null ||
+    { [ -e "$ST/snap/$head/.lts/ready" ] && [[ $(cat "$ST/snap/$head/.oma-main" 2>/dev/null) == "$head" ]]; } || return 1
+  timeout -k 2 40 sudo -n -u ltsgh /srv/lts/bin/lts-ghcompare "$req" "$head" </dev/null >/dev/null 2>&1; GH_RC=$?
+  (( GH_RC == 0 )); }
+resolve_req() { local full; GH_RC=''
+  [[ $SNAPC =~ ^[0-9a-f]{40}$ ]] || return 1
+  full=$("${OMA_NL[@]}" rev-parse -q --verify "$REQ_COMMIT^{commit}" 2>/dev/null) || full=''
+  if [[ $full =~ ^[0-9a-f]{40}$ ]]; then
+    "${OMA_NL[@]}" merge-base --is-ancestor "$full" "$SNAPC" 2>/dev/null && return 0
+    # (legacy layout: the files change in place, no snapshot to vouch for)
+    [[ $ENV_PINNED == true ]] || return 1
+    if { "${OMA_NL[@]}" merge-base --is-ancestor "$full" refs/heads/main 2>/dev/null ||
+         "${OMA_NL[@]}" merge-base --is-ancestor "$full" refs/tip/main 2>/dev/null; } && same_trees "$full" "$SNAPC"; then
+      ENV_COMMIT=$full; return 0; fi
+  fi
+  # REQ in the snapshot's history by GitHub's word: the check runs on the snapshot (env_commit stays the snapshot's
+  # newer commit: its proofs/ for the shortest rule, stricter)
   [[ $ENV_PINNED == true ]] || return 1
-  "${OMA_NL[@]}" merge-base --is-ancestor "$full" refs/heads/main 2>/dev/null && same_trees "$full" "$SNAPC" || return 1
-  ENV_COMMIT=$full; }
+  gh_ancestor "${full:-$REQ_COMMIT}" "$SNAPC" && return 0
+  # (12-18, F2) REQ newer than the snapshot, but our tip has REQ in its history and the snapshot's four trees (main
+  # moved by proofs/ only, so lts-fcsync made no new snapshot): the check runs as the tip, as to_head does
+  local t; t=$("${OMA_NL[@]}" rev-parse -q --verify "refs/tip/main^{commit}" 2>/dev/null) || return 1
+  [[ $GH_RC == 3 && $t =~ ^[0-9a-f]{40}$ && $t != "$SNAPC" ]] && same_trees "$t" "$SNAPC" &&
+    gh_ancestor "${full:-$REQ_COMMIT}" "$t" && { ENV_COMMIT=$t; return 0; }
+  return 1; }
 # repin: pin again, and look oma_commit up again on what it pinned. pin always sets env_commit to the snapshot's own
 # commit; a check asked for a commit the snapshot serves (proofs/ only) must keep that commit (r5: the retry of a lost
 # race re-pinned to the same snapshot and reported the snapshot's commit, while lint and the shortest rule had read the
@@ -247,9 +478,15 @@ repin() { pin
 # snapshot's trees). A head whose trees differ (a snapshot is due) leaves env_commit as it is. Pinned layout only.
 to_head() { local h
   [[ $ENV_PINNED == true && $SNAPC =~ ^[0-9a-f]{40}$ && $ENV_COMMIT =~ ^[0-9a-f]{40}$ ]] || return 0
-  h=$("${OMA_NL[@]}" rev-parse -q --verify "refs/heads/main^{commit}" 2>/dev/null) || return 0
+  h=$(newest_main) || return 0
   [[ $h =~ ^[0-9a-f]{40}$ && $h != "$ENV_COMMIT" ]] || return 0
-  "${OMA_NL[@]}" merge-base --is-ancestor "$ENV_COMMIT" "$h" 2>/dev/null && same_trees "$h" "$SNAPC" || return 0
+  # (12-18) h is newer than env_commit: verified ancestry, or h is the tip (refs/tip/main, chosen by newest_main only
+  # when it is not on refs/heads/main's history). Every commit here came from main, which is never rewritten, no later
+  # than the newest tip import: env_commit (a snapshot's commit or a resolved oma_commit) is never newer than the tip,
+  # even when the tip's history is missing (depth 1). Moving forward only makes the shortest rule stricter.
+  { "${OMA_NL[@]}" merge-base --is-ancestor "$ENV_COMMIT" "$h" 2>/dev/null ||
+    [[ $h == "$("${OMA_NL[@]}" rev-parse -q --verify "refs/tip/main^{commit}" 2>/dev/null)" ]]; } &&
+    same_trees "$h" "$SNAPC" || return 0
   ENV_COMMIT=$h; }
 # sync_main [NEED]: lts-fcsync; then pin again (a newer main is a newer snapshot: this check has read nothing from the
 # old one yet, or reads it again). SYNC_RC: lts-fcsync's exit (75: its lock wait ran out).
@@ -261,7 +498,9 @@ sync_main() { local s0; now_ms; s0=$NOW
 if [ -n "$REQ_COMMIT" ]; then
   [[ $REQ_COMMIT =~ ^[0-9a-fA-F]{7,64}$ ]] || fault "bad oma_commit: $REQ_COMMIT"
   REQ_COMMIT=${REQ_COMMIT,,}
-  resolve_req || sync_main "$REQ_COMMIT"
+  # (12-18, F2) GitHub answered that oma_commit is not in main's history at all (diverged): no sync can help
+  resolve_req || { [[ $GH_RC == 4 ]] && fault "server: oma_commit $REQ_COMMIT is not in lefttosolve2/open-math-agents main's history (GitHub compare)"
+                   sync_main "$REQ_COMMIT"; }
 fi
 to_head
 
@@ -271,9 +510,9 @@ CHECKS=()
 # reject NAME REASON [EXTRA JSON]: a rejection decided before Lean ran
 reject() { local x=${3:-}; [ -n "$x" ] || x='{}'
   pinned_still
-  jq -nc --rawfile r <(printf %s "$2") --arg fc "$1" --slurpfile x <(printf %s "$x") --argjson env "$(envj)" \
+  jq -nc --rawfile r <(printf %s "$2") --arg fc "$1" --slurpfile x <(printf %s "$x") --slurpfile env <(envj) \
   --argjson ch "$(printf '%s\n' "${CHECKS[@]}" | jq -R . | jq -sc 'map(select(. != ""))')" \
-  "$JQFIT"'{verdict: "rejected", reason: $r, failed_check: $fc, checks: $ch} + $x[0] + $env | fit'; exit 0; }
+  "$JQFIT"'{verdict: "rejected", reason: $r, failed_check: $fc, checks: $ch} + $x[0] + $env[0] | fit'; exit 0; }
 # before a verdict: the pinned snapshot is still the one we started on (it cannot change while we hold its use lock;
 # should it have anyway, the verdict is a fault, never an accept or a rejection)
 # The shortest rule and lint read env_commit (PRE_COMMIT: the commit they last ran on); a verdict where env_commit is
@@ -376,6 +615,22 @@ if [ -n "$ON" ]; then
       reject shortest "already proved: $P is on main. A new proof replaces it only if it is at least 5% and 20 characters shorter, comments and spaces not counted (yours: $NEW, current: $OLD); otherwise take another problem" \
         "{\"prooflen\": {\"new\": $NEW, \"old\": $OLD}}"
     fi
+    # (12-19) main's header rule for a replacement (#283761, 355c8ad; tools/batch_check.sh, verdict_one.sh, git_merge.sh):
+    # the shorter proof must keep every "-- Credit:" / "-- Source:" line of main's file. Same prooflen.py, same sandbox
+    # and limits; exit 1 = a header line dropped (main's own reject text), anything else = fault, never a pass. A
+    # prooflen.py without --check-headers (a snapshot older than the rule) is a fault too.
+    grep -q -- '--check-headers' "$OM/tools/prooflen.py" 2>/dev/null || fault "server: main's tools/prooflen.py has no --check-headers (header rule)"
+    ( (ulimit -v 2097152; timeout -k 2 "$(limit 20 5)" bwrap --unshare-all --die-with-parent --new-session --ro-bind / / "${HIDEKEY[@]}" \
+        --tmpfs /tmp --dev /dev --proc /proc --chdir "$OM" env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+        python3 -I tools/prooflen.py --check-headers "$W/old.lean" "$W/$B") > /dev/null 2> "$W/headers.err" ); hrc=$?
+    tm shortest_ms "$t0"; now_ms; t0=$NOW
+    # exit 1 counts only when prooflen.py itself said why: its stderr is the missing header lines and nothing else
+    # (bwrap, ulimit or python failing also exit 1, with other text or none: a fault, never a rejection)
+    if (( hrc == 1 )) && [ -s "$W/headers.err" ] && ! grep -qviE '^[[:space:]]*--[[:space:]]*(credit|source):' "$W/headers.err"; then
+      reject shortest "replacement proof for $P must preserve existing -- Credit: and -- Source: header lines" \
+        "{\"prooflen\": {\"new\": $NEW, \"old\": $OLD}, \"headers\": \"missing\"}"
+    fi
+    (( hrc == 0 )) || fault "server: tools/prooflen.py --check-headers failed (exit $hrc)"
     SHORTEST_X="{\"replaces_main\": true, \"prooflen\": {\"new\": $NEW, \"old\": $OLD}}"
   else
     tm shortest_ms "$t0"
@@ -790,8 +1045,21 @@ if ! (( ${#LOPTS[@]} )) || [[ $OPTS_ENGINE != stock ]]; then
   mkdir -p "$CD" && { cmp -s "$RUNF" "$CD/$B" || { cp "$RUNF" "$CD/.$ID" && mv -f "$CD/.$ID" "$CD/$B"; }; } ||
     fault "server: cannot stage the content path"
   RUNF=$CD/$B
+  # (F4 v3) every job that uses this content dir signs in; the dir is removed by its last user, so the list holds every
+  # job that shared the dir with us (and possibly earlier ones still overlapping a later one: never fewer)
+  F4ME="$$ $ID $(date +%s%N)"; printf '%s\n' "$F4ME" >> "$CD/.f4users" 2>/dev/null || F4ME=''
 fi
 tm setup_ms "$SETUP0"
+# (12-18, F4) repeat timeouts: the same input that timed out twice within 6 h at a budget of at least 90% of this one's
+# is not run a third time: a timeout fault at once. Never an accept. $ST/timeouts/<identity> holds "<epoch> <timeout_s>"
+# lines: hashes and numbers only, no file text. (v2, 12-18: the identity is what the file depends on, see f4_tid)
+TOD=$ST/timeouts
+TID=$(f4_tid)
+if [[ $TID =~ ^[0-9a-f]{64}$ ]]; then
+  mkdir -p "$TOD" 2>/dev/null; find "$TOD" -maxdepth 1 -type f -mmin +360 -delete 2>/dev/null || true
+  TON=$(f4_count "$TOD/$TID" "$TIMEOUT" "$(date +%s)")
+  (( TON >= 2 )) && tfault "timeout (repeat: $TON earlier timeouts on this input within 6 h)" "$TIMEOUT" lean
+else TID=''; fi
 s=$(date +%s%N)
 if (( ${#LOPTS[@]} )) && [[ $OPTS_ENGINE == stock ]]; then
   ENGINE=stock
@@ -857,7 +1125,7 @@ fi
 PARITY_GATE=$PARITY
 [[ $SHADOW == true ]] && PARITY=shadow
 # the log, the reason and the axioms go to jq through pipes (see fault): one argument may not pass 128 KB
-res() { pinned_still; tm post_ms "$LEAN_END"; jq -nc --argjson env "$(envj)" --arg v "$1" --rawfile r <(printf %s "$2") --argjson rc "$RC" --argjson ms "$ms" --rawfile log <(printf %s "$log") --arg lc "${LINT_COMMIT:-}" --argjson lm "${LINT_MS:-0}" --arg en "$ENGINE" --arg ty "${TYPE:-}" --arg to "${TO:-0}" --arg tos "$TIMEOUT" --arg bd "${BUILD:-none}" --argjson bms "${BUILD_MS:-0}" --arg ca "$CACHE" \
+res() { pinned_still; tm post_ms "$LEAN_END"; jq -nc --slurpfile env <(envj) --arg v "$1" --rawfile r <(printf %s "$2") --argjson rc "$RC" --argjson ms "$ms" --rawfile log <(printf %s "$log") --arg lc "${LINT_COMMIT:-}" --argjson lm "${LINT_MS:-0}" --arg en "$ENGINE" --arg ty "${TYPE:-}" --arg to "${TO:-0}" --arg tos "$TIMEOUT" --arg bd "${BUILD:-none}" --argjson bms "${BUILD_MS:-0}" --arg ca "$CACHE" \
   --argjson ch "$(printf '%s\n' "${CHECKS[@]}" | jq -R . | jq -sc 'map(select(. != ""))')" --arg fc "${3:-}" --argjson sx "$SHORTEST_X" \
   --arg cs "${CHECKSH_SHA:-}" --arg par "$PARITY" --rawfile ax <(printf %s "${AXIOMS:-}") --arg ao "${AUDIT_OUTPUT:-}" \
   "$JQFIT"'{verdict: $v, reason: $r, checks: $ch, exit_code: $rc, elapsed_ms: $ms, lean_ms: $ms, build: $bd, build_ms: $bms, log: $log, lint_commit: $lc, lint_ms: $lm, engine: $en, type: $ty, parity: $par}
@@ -866,12 +1134,21 @@ res() { pinned_still; tm post_ms "$LEAN_END"; jq -nc --argjson env "$(envj)" --a
    + (if $ax != "" then {axioms: ($ax | split(", "))} else {} end)
    + (if $ao != "" and $ao != "none" then {audit_output: $ao} else {} end)
    + (if $to == "1" then {timed_out: true, timeout_s: ($tos | tonumber), timeout_phase: "lean"} else {} end)
-   + (if $ca != "" then {cache: $ca} else {} end) + $env | fit'; exit 0; }
+   + (if $ca != "" then {cache: $ca} else {} end) + $env[0] | fit'; exit 0; }
 
 case $RC in
   0) ;;
   1) ;;
-  124) TO=1; res fault "timeout: Lean over ${TIMEOUT} s";;
+  124) TO=1; [[ -n $TID ]] && f4_record "$TIMEOUT"
+       res fault "timeout: Lean over ${TIMEOUT} s";;
+  # leanfast >= mem2 (memory_exit_code 3): this check alone was stopped for its own memory; not a timeout, not
+  # the generic 137 (capacity, quarantine, another check's memory). The GB figure from leanfast's stderr line, if any.
+  3) if [[ $ENGINE == leanfast ]]; then
+       [[ -n $TID ]] && f4_record "$TIMEOUT" 2
+       GB=$(grep -am1 '^leanfast: ' "$W/out.log" | grep -oE '[0-9]+(\.[0-9]+)? GB' | head -1)
+       res fault "leanfast: stopped for its own memory${GB:+ ($GB)}"
+     fi
+     res fault "$ENGINE: exit $RC (no verdict)";;
   137) res fault "leanfast: killed (memory, capacity or quarantine)";;
   70) res fault "$ENGINE: internal error (or the memory scope could not be made)";;
   75) res fault "leanfast: no server answered";;

@@ -2,3 +2,6 @@
 	directory = *
 [core]
 	hooksPath = /dev/null
+[diff]
+	# blob-less oma.git: rename detection in lts-prebuild's `git log --name-only` would fetch old blobs one by one
+	renames = false

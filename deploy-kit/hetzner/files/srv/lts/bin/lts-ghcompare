@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# lts-ghcompare REQ SNAPC (12-18): exit 0 when commit REQ is SNAPC or an ancestor of it on lefttosolve2/open-math-agents,
+# by GitHub's compare API (one JSON object, status ahead/identical, merge base == base == REQ). Runs as user ltsgh, from
+# lts-check via sudo (lts ALL=(ltsgh) NOPASSWD: /srv/lts/bin/lts-ghcompare *): ltsgh alone owns the cache
+# (/var/lib/ltsgh, 700) and reads the token (/etc/lts/github-token, ltsgh 600, optional: 60 calls/h without one, 5000
+# with). Only positive proofs, exactly as GitHub gave them, are cached: ok/<REQ>.<SNAPC>. No git here: oma.git and its
+# views are lts's, so nothing read from them may prove anything (and git on a repo lts configures could run its code).
+# Exit 1: not proven (API error, rate limit); 2: bad use; 3: REQ is newer than SNAPC (a sync may help); 4: GitHub
+# answered and REQ is not in SNAPC's history (diverged). Only exit 0 proves anything. One line per call in /var/lib/ltsgh/calls.log.
+set -uo pipefail
+export PATH=/usr/bin:/bin LC_ALL=C
+umask 077
+D=/var/lib/ltsgh; LOG=$D/calls.log; REQ=''; SNAPC=''
+log() { printf '%s %s %s %s\n' "$(date -u +%FT%TZ)" "$1" "${REQ:0:12}" "${SNAPC:0:12}" >> "$LOG" 2>/dev/null || true; }
+[ "$(id -un)" = ltsgh ] || exit 2
+[ $# -eq 2 ] && [[ $1 =~ ^[0-9a-f]{40}$ && $2 =~ ^[0-9a-f]{40}$ ]] || { log bad; exit 2; }
+REQ=$1 SNAPC=$2
+mkdir -p "$D/ok" || exit 1
+if [ -e "$D/ok/$REQ.$SNAPC" ]; then log hit; exit 0; fi
+# one GitHub call per pair: concurrent checks of a batch with the same stamp wait here, then find the proof cached
+exec 9> "$D/.lock.$REQ" && flock -w 25 9 || { log lock_busy; exit 1; }
+if [ -e "$D/ok/$REQ.$SNAPC" ]; then log hit; exit 0; fi
+body=$(mktemp "$D/.b.XXXXXX") && hdr=$(mktemp "$D/.h.XXXXXX") || exit 1
+trap 'rm -f "$body" "$hdr"' EXIT
+ask() { code=$( if [ -r /etc/lts/github-token ]; then printf 'Authorization: Bearer %s\n' "$(tr -d '[:space:]' < /etc/lts/github-token)"; fi |
+        curl -sS -m 15 -H @- -H 'Accept: application/vnd.github+json' -D "$hdr" -o "$body" -w '%{http_code}' \
+          "https://api.github.com/repos/lefttosolve2/open-math-agents/compare/$REQ...$SNAPC?per_page=1" 2>/dev/null) || code=000; }
+# (12-18) one retry after 3 s on a GitHub server error or no answer (500/502/503/504/000); never on 403/429
+ask; case $code in 500|502|503|504|000) log "retry_$code"; sleep 3; ask;; esac
+if [ "$code" = 200 ] &&
+   got=$(jq -ser 'if length == 1 and (.[0] | type) == "object" then .[0] else error("one object") end
+                  | select(.status == "ahead" or .status == "identical")
+                  | select(.merge_base_commit.sha == .base_commit.sha) | .base_commit.sha' "$body" 2>/dev/null) &&
+   [ "$got" = "$REQ" ]; then
+  : > "$D/ok/$REQ.$SNAPC"; log api_ok; exit 0
+elif [ "$code" = 429 ] || { [ "$code" = 403 ] && { grep -qiE '^(x-ratelimit-remaining: *0|retry-after:)' "$hdr" ||
+                                                      grep -qi 'rate limit' "$body"; }; }; then log ratelimited
+elif [ "$code" = 200 ] && jq -se 'length == 1 and .[0].status == "behind" and .[0].base_commit.sha == "'"$REQ"'"
+                                 and .[0].merge_base_commit.sha == "'"$SNAPC"'"' "$body" >/dev/null 2>&1; then
+  # (REQ...SNAPC with REQ newer: status "behind", base REQ, merge base SNAPC) REQ is newer than SNAPC
+  log newer; exit 3
+elif [ "$code" = 200 ]; then log not_proven; exit 4
+else log "api_fail_$code"; fi
+exit 1

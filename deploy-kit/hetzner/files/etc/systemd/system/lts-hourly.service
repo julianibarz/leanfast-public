@@ -1,0 +1,6 @@
+[Unit]
+Description=hourly lts-check summary line in /var/log/lts-hourly.log
+
+[Service]
+Type=oneshot
+ExecStart=/srv/lts/bin/lts-hourly
