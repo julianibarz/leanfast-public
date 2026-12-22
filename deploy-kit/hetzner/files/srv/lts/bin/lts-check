@@ -666,10 +666,27 @@ mkdir -p "$W/root/${P%/*}" && rm -f "$W/root/$P" && cp "$W/$B" "$W/root/$P" || f
 tm stage_ms "$t0"
 # sandboxed: no network, read-only /, private /tmp, 20 s, 2 GB address space (lint.py evaluates `**` expressions)
 LT=$(limit 20 5)
+# As batch_check.sh stage_lint_base: an unavailable list (including older lint) skips these rules.
+LINT_BASE_ENV=()
+rm -f -- "$W/lint-base" "$W/lint-base.tmp"
+if asked=$( (ulimit -v 2097152; timeout -k 2 "$LT" bwrap --unshare-all --die-with-parent --new-session --ro-bind / / "${HIDEKEY[@]}" --tmpfs /tmp \
+        --dev /dev --proc /proc --chdir "$W/root" env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+        python3 -I tools/lint.py --base-paths "$P") 2>/dev/null) && [[ -n $asked ]]; then
+  # which of those paths env_commit has: read from main's git tree (the snapshot's .oma holds no proofs/), the same
+  # ls-tree the shortest rule reads (line ~598); batch_check.sh does `git ls-tree HEAD` of its workspace
+  mapfile -t want < <(printf '%s\n' "$asked" | grep -Ev '^/|(^|/)\.\.(/|$)|^$')
+  if (( ${#want[@]} == 0 )) && : > "$W/lint-base.tmp" ||
+     "${OMA_NL[@]}" --literal-pathspecs ls-tree -z --name-only "$ENV_COMMIT" -- "${want[@]}" > "$W/lint-base.tmp" 2>/dev/null; then
+    mv -f -- "$W/lint-base.tmp" "$W/lint-base" &&
+    LINT_BASE_ENV=("OMA_LINT_BASE_FILES=$W/lint-base")
+  else
+    rm -f -- "$W/lint-base.tmp"
+  fi
+fi
 ls=$(date +%s%N)
 LINT=$( (ulimit -v 2097152; timeout -k 2 "$LT" bwrap --unshare-all --die-with-parent --new-session --ro-bind / / "${HIDEKEY[@]}" --tmpfs /tmp \
         --dev /dev --proc /proc --chdir "$W/root" env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
-        python3 -I tools/lint.py "$P" data/catalog.json) 2> "$W/lint.err"); lrc=$?
+        "${LINT_BASE_ENV[@]}" python3 -I tools/lint.py "$P" data/catalog.json) 2> "$W/lint.err"); lrc=$?
 LINT_MS=$(( ($(date +%s%N) - ls) / 1000000 )); TM[lint_ms]=$LINT_MS
 # (the own dir can hold a link per file on main: statements/ has ~40k; removed now, so that its cost is measured)
 now_ms; t0=$NOW

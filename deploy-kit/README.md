@@ -9,7 +9,7 @@ Status, 2026-12-20 (this branch = what runs on the production checking server, h
   builder's home path). Build it before `install.sh base`, on Ubuntu 24.04 (glibc 2.39) with Rust stable:
       cd lts-api && cargo build --release --locked
       install -m 755 target/release/lts-api ../deploy-kit/hetzner/files/srv/lts/bin/lts-api
-- `lts-check`: F4 v3 (cbc5fff), with the header rule r2 (d3ec738); identical to hz1's live copy (sha256 c807dd5f...).
+- `lts-check`: F4 v3 (cbc5fff), with the header rule r2 (d3ec738) and the already-proved lint base (OMA_LINT_BASE_FILES, 2026-12-22); sha256 6c8af464.... hz1 runs this once its install is approved (until then hz1 is c807dd5f...).
 - `lts-omafetch` v2 (fills a history gap by commit id instead of refetching all of main) and `parity_checksh`
   (+ check.sh 94de7ad0) are hz1's live copies.
 - leanfast: the kit installs the public release 0.2.0-rc9w-lake-noret (`hetzner/releases/`). hz1 itself runs a later
