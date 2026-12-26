@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
 # lts-snap: the file work of lts-fcsync's per-commit snapshots (/srv/lts/snap/<commit>, see lts-fcsync and PINNING.md).
 #   lts-snap update DIR < tar     DIR (a hardlinked copy of the previous snapshot) becomes main's commit: the tar is
-#                                 `git archive <commit> tools data statements reductions`
+#                                 `git archive <commit> tools data statements reductions content/proposals content/physics/problems`
+#                                 (those of OMA_DIRS the commit has)
 #   lts-snap harvest OLD CUR      link modules built in OLD after it was made into CUR, where they are valid (run by
 #                                 lts-fcsync under both snapshots' build locks: no Lake in either)
 #   lts-snap seed CUR NEW         NEW/.lake/build: CUR's complete, frozen modules only, hardlinked (r5: lts-fcsync makes
@@ -19,7 +20,13 @@
 import json, os, re, stat, sys, tarfile
 
 LIBS = {"statements": ("OMAStatements", "S_"), "reductions": ("OMAReductions", "R_")}
-OMA_DIRS = ("tools", "data", "statements", "reductions")
+# + the two dirs of content/ that main's tools/lint.py reads (accepted proposals, Lean physics problems)
+OMA_DIRS = ("tools", "data", "statements", "reductions", "content/proposals", "content/physics/problems")
+
+
+def in_trees(name):
+    """a file path under one of OMA_DIRS"""
+    return any(name.startswith(d + "/") for d in OMA_DIRS)
 LIB_DIRS = {lib for lib, _ in LIBS.values()}
 IMPORT = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+(.*)$")
 
@@ -252,7 +259,7 @@ def update(root):
         if name.startswith("./"):
             name = name[2:]
         parts = name.split("/")
-        if parts[0] not in OMA_DIRS or ".." in parts or not (m.isfile() or m.issym()):
+        if not in_trees(name) or ".." in parts or not (m.isfile() or m.issym()):
             continue
         dst = os.path.join(oma, name)
         seen_oma.add(name)

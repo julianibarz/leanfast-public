@@ -123,7 +123,7 @@ if DEV:
     try:
         while subprocess.run(["systemctl", "is-active", "--quiet", "lts-fcsync.service"]).returncode == 0: time.sleep(1)
         M = git("rev-parse", "refs/heads/main"); snap = os.path.basename(os.path.realpath(f"{ST}/fcmain"))
-        trees = lambda c: git("ls-tree", c, "--", "tools", "data", "statements", "reductions")
+        trees = lambda c: git("ls-tree", c, "--", "tools", "data", "statements", "reductions", "content/proposals", "content/physics/problems")
         chk(trees(M) == trees(snap), f"T7 precondition: main {M[:10]} has the snapshot's ({snap[:10]}) trees")
         idx = f"/tmp/b3idx.{os.getpid()}"; IE = {"GIT_INDEX_FILE": idx}
         IDENT = ["-c", "user.name=b3-tests", "-c", "user.email=b3-tests@invalid"]

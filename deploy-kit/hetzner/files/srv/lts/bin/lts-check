@@ -427,8 +427,8 @@ newest_main() { local m t
   t=$("${OMA_NL[@]}" rev-parse -q --verify "refs/tip/main^{commit}" 2>/dev/null) || { echo "$m"; return 0; }
   if [[ $t == "$m" ]] || "${OMA_NL[@]}" merge-base --is-ancestor "$t" "$m" 2>/dev/null; then echo "$m"; else echo "$t"; fi; }
 same_trees() { local a b
-  a=$("${OMA_NL[@]}" ls-tree "$1" -- tools data statements reductions 2>/dev/null) &&
-  b=$("${OMA_NL[@]}" ls-tree "$2" -- tools data statements reductions 2>/dev/null) && [[ $a == "$b" ]]; }
+  a=$("${OMA_NL[@]}" ls-tree "$1" -- tools data statements reductions content/proposals content/physics/problems 2>/dev/null) &&
+  b=$("${OMA_NL[@]}" ls-tree "$2" -- tools data statements reductions content/proposals content/physics/problems 2>/dev/null) && [[ $a == "$b" ]]; }
 # gh_ancestor REQ HEAD (12-18): REQ is HEAD or an ancestor of it on open-math-agents by GitHub's compare API, asked by
 # lts-ghcompare as user ltsgh (sudo; it alone owns the proof cache and reads the token: lts can do neither). For
 # ancestry we cannot see here: a commit not fetched yet (the full fetch takes minutes at GitHub), or a hole in the local
@@ -653,7 +653,10 @@ now_ms; TM[prep_ms]=$(( NOW - T0 )); t0=$NOW
 rm -rf "$W/root"
 OWN=${P%%/*} FARM=''
 mkdir -p "$W/root" || fault "server: cannot stage lint"
-for d in tools data statements reductions; do
+# content: the accepted proposals and Lean physics problems (content/proposals, content/physics/problems), which
+# main's lint reads as problems waiting for a statement (data/../content/...). A snapshot holds only those two dirs
+# of content/; an older one holds none (the link then dangles and lint sees no proposals, as before).
+for d in tools data statements reductions content; do
   if [ "$d" != "$OWN" ]; then ln -s "$OM/$d" "$W/root/$d" || fault "server: cannot stage lint"
   elif ln -s "$OM/$d" "$W/root/.s" && FARM=$(python3 -I -c "$FARM_PY" take "$OM/$d" "$W/root/$d" "$ST/lintfarm" "$d" "$ID") &&
        [[ $FARM =~ ^(pool|new)\ [0-9a-f]{32}$ ]] && [ ! -e "$W/root/$P" ] && [ ! -L "$W/root/$P" ]; then TM[lint_farm_${FARM%% *}]=1

@@ -57,7 +57,31 @@ newest_main() { local m t
   t=$("${GNL[@]}" rev-parse -q --verify "refs/tip/main^{commit}" 2>/dev/null) || { echo "$m"; return 0; }
   if [[ $t == "$m" ]] || "${GNL[@]}" merge-base --is-ancestor "$t" "$m" 2>/dev/null; then echo "$m"; else echo "$t"; fi; }
 # trees C: the four trees a snapshot is made of
-trees() { "${GNL[@]}" ls-tree "$1" -- tools data statements reductions; }
+TREES=(tools data statements reductions content/proposals content/physics/problems)
+trees() { "${GNL[@]}" ls-tree "$1" -- "${TREES[@]}"; }
+has_trees() { [[ $(cat "$1/.lts/trees" 2>/dev/null) == "${TREES[*]}" ]]; }
+# CONTENT_OK_PY OMA DIR...: stdin is `git ls-tree -r` of DIRs; exit 0 iff OMA/DIR holds exactly those files (git blob
+# ids of the bytes), nothing else
+CONTENT_OK_PY='
+import hashlib, os, sys
+oma, dirs = sys.argv[1], sys.argv[2:]
+want = {}
+for line in sys.stdin.buffer.read().split(b"\n"):
+    if not line: continue
+    meta, name = line.split(b"\t", 1)
+    mode, kind, oid = meta.split()
+    if kind != b"blob" or mode not in (b"100644", b"100755"): sys.exit(1)
+    want[os.fsdecode(name)] = oid.decode()
+got = {}
+for d in dirs:
+    for dp, dn, fs in os.walk(os.path.join(oma, d)):
+        for f in fs:
+            p = os.path.join(dp, f)
+            if os.path.islink(p): sys.exit(1)
+            data = open(p, "rb").read()
+            got[os.path.relpath(p, oma)] = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+sys.exit(0 if got == want else 1)
+'
 # same_trees A B: both readable and equal
 same_trees() { local a b; a=$(trees "$1" 2>/dev/null) && b=$(trees "$2" 2>/dev/null) && [[ $a == "$b" ]]; }
 # Retention sweep, every 10 min at most (review r6, 8): a job's work dir and its content-addressed copy (work/c/<sha>)
@@ -178,7 +202,7 @@ print(seen)
   OM=$S/omamain
   if [ ! -e "$OM/.git" ]; then
     "${G[@]}" worktree prune; "${G[@]}" worktree add -q --detach --no-checkout "$OM" "$main"
-    git -c core.hooksPath=/dev/null -C "$OM" sparse-checkout set tools data statements reductions
+    git -c core.hooksPath=/dev/null -C "$OM" sparse-checkout set "${TREES[@]}"
   fi
   git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$OM" checkout -q -f --detach "$main"
   echo "$main" > "$FCM/.oma-main"
@@ -201,7 +225,8 @@ NEW=$SNAP/$main
 # the current snapshot's commit, when it is one (not the legacy base)
 CURC=''; [[ ${CUR%/*} == "$SNAP" && -e $CUR/.lts/ready ]] && CURC=$(cat "$CUR/.oma-main" 2>/dev/null) || true
 [[ $CURC =~ ^[0-9a-f]{40}$ && $CURC == "${CUR##*/}" ]] || CURC=''
-if [[ -n $CURC && $CUR != "$NEW" ]]; then
+# a snapshot made before content/ was a snapshot tree has no .lts/trees: it stands for no other commit
+if [[ -n $CURC && $CUR != "$NEW" ]] && has_trees "$CUR"; then
   # what lts-check asked for is there already (another run made it meanwhile): nothing to make
   if [[ -n $NEED ]] && on_main "$NEED" && { "${GNL[@]}" merge-base --is-ancestor "$NEED^{commit}" "$CURC" 2>/dev/null ||
                                             same_trees "$NEED^{commit}" "$CURC"; }; then
@@ -239,7 +264,7 @@ if [ "$CUR" != "$NEW" ]; then
       esac
     done
     mkdir -p "$T/.oma" "$T/.lake/build"
-    have=(); for d in tools data statements reductions; do
+    have=(); for d in "${TREES[@]}"; do
       [ -n "$("${GNL[@]}" ls-tree "$main" -- "$d")" ] && have+=("$d"); done
     # (set -e, pipefail: a failed archive or update stops the run before the flip; the .new dir goes next run)
     # (12-18) the new blobs in ONE fetch (archive would lazy-fetch them one by one: 5 min under GitHub throttling, with
@@ -254,7 +279,14 @@ if [ "$CUR" != "$NEW" ]; then
     timeout -k 5 "${LTS_FCSYNC_ARCHIVE_S:-600}" "${G[@]}" archive --format=tar "$main" "${have[@]}" | python3 -I "$HERE/lts-snap" update "$T" > "$T.stats"
     # every shared file read-only (Lake rewrites some outputs in place; a rebuild must fail, never write through a link)
     find "$T" -path "$T/.lake/config" -prune -o -path "$T/.lake/packages" -prune -o -type f -perm /222 -exec chmod a-w {} +
-    mkdir "$T/.lts"; : > "$T/.lts/use.lock"; : > "$T/.lts/build.lock"; chmod 644 "$T/.lts/use.lock" "$T/.lts/build.lock"
+    mkdir "$T/.lts"
+    # .lts/trees only when the snapshot's content/ dirs are exactly main's (an lts-snap that does not know them leaves
+    # them absent): else no record, and this snapshot stands for no other commit
+    if "${GNL[@]}" ls-tree -r "$main" -- content/proposals content/physics/problems |
+         python3 -I -c "$CONTENT_OK_PY" "$T/.oma" content/proposals content/physics/problems; then
+      printf '%s\n' "${TREES[*]}" > "$T/.lts/trees"
+    else echo "main $main: snapshot content/ differs from main's: no .lts/trees" >&2; fi
+    : > "$T/.lts/use.lock"; : > "$T/.lts/build.lock"; chmod 644 "$T/.lts/use.lock" "$T/.lts/build.lock"
     echo "$main" > "$T/.oma-main"
     # (review r6, 3) the catalog's formal-conjectures commit against the workspace's (root's /srv/lts/fc_rev): a catalog
     # that moved FC makes lts-check fault every check on this snapshot until FC is rebuilt (by hand). Said loudly.

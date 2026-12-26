@@ -54,7 +54,7 @@ if [ ! -e "$S/omamain/.git" ]; then
   [ ! -e "$S/omamain" ] || mv -T "$S/omamain" "$S/omamain.old.$(date +%s)"
   asu "${G[@]}" worktree prune
   asu "${G[@]}" worktree add -q --detach --no-checkout "$S/omamain" "$commit"
-  asu git -c core.hooksPath=/dev/null -C "$S/omamain" sparse-checkout set tools data statements reductions
+  asu git -c core.hooksPath=/dev/null -C "$S/omamain" sparse-checkout set tools data statements reductions content/proposals content/physics/problems
   asu git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$S/omamain" checkout -q -f --detach "$commit"
   say "state/omamain: main's worktree at $commit"
 fi

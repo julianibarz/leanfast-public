@@ -223,8 +223,8 @@ head -c 2097153 > "$W/$B"
 OMA_GIT=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C /srv/lts/oma.git)
 OMA_NL=(env GIT_NO_LAZY_FETCH=1 "${OMA_GIT[@]}")
 same_trees() { local a b
-  a=$("${OMA_NL[@]}" ls-tree "$1" -- tools data statements reductions 2>/dev/null) &&
-  b=$("${OMA_NL[@]}" ls-tree "$2" -- tools data statements reductions 2>/dev/null) && [[ $a == "$b" ]]; }
+  a=$("${OMA_NL[@]}" ls-tree "$1" -- tools data statements reductions content/proposals content/physics/problems 2>/dev/null) &&
+  b=$("${OMA_NL[@]}" ls-tree "$2" -- tools data statements reductions content/proposals content/physics/problems 2>/dev/null) && [[ $a == "$b" ]]; }
 resolve_req() { local full
   full=$("${OMA_NL[@]}" rev-parse -q --verify "$REQ_COMMIT^{commit}" 2>/dev/null) || return 1
   [[ $full =~ ^[0-9a-f]{40}$ && $SNAPC =~ ^[0-9a-f]{40}$ ]] || return 1
@@ -398,7 +398,10 @@ now_ms; TM[prep_ms]=$(( NOW - T0 )); t0=$NOW
 rm -rf "$W/root"
 OWN=${P%%/*} FARM=''
 mkdir -p "$W/root" || fault "server: cannot stage lint"
-for d in tools data statements reductions; do
+# content: the accepted proposals and Lean physics problems (content/proposals, content/physics/problems), which
+# main's lint reads as problems waiting for a statement (data/../content/...). A snapshot holds only those two dirs
+# of content/; an older one holds none (the link then dangles and lint sees no proposals, as before).
+for d in tools data statements reductions content; do
   if [ "$d" != "$OWN" ]; then ln -s "$OM/$d" "$W/root/$d" || fault "server: cannot stage lint"
   elif ln -s "$OM/$d" "$W/root/.s" && FARM=$(python3 -I -c "$FARM_PY" take "$OM/$d" "$W/root/$d" "$ST/lintfarm" "$d" "$ID") &&
        [[ $FARM =~ ^(pool|new)\ [0-9a-f]{32}$ ]] && [ ! -e "$W/root/$P" ] && [ ! -L "$W/root/$P" ]; then TM[lint_farm_${FARM%% *}]=1
